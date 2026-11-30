@@ -1,3 +1,177 @@
+use crate::source2::resource::Source2Resource;
+use crate::vpk::normalize_path;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+
+const KV3_MAGIC_V4: u32 = 0x4B56_3304;
+const KV3_TRAILER: u32 = 0xFFEE_DD00;
+const GENERIC_FORMAT_GUID: [u8; 16] = [
+    0x7c, 0x16, 0x12, 0x74, 0xe9, 0x06, 0x98, 0x46, 0xaf, 0xf2, 0xe6, 0x3e, 0xb5, 0x90, 0x37, 0xe7,
+];
+
+#[derive(Debug, Clone)]
+pub struct DrawCallMeta {
+    pub material: String,
+    pub index_count: usize,
+}
+
+/// Extracts every draw call's real `.vmat` material path and index count from a compiled
+/// `.vmdl_c` (`MDAT` blocks) or `.vmesh_c` (`DATA` block).
+pub fn extract_draw_calls(resource_bytes: &[u8]) -> Vec<DrawCallMeta> {
+    let Ok(res) = Source2Resource::parse(resource_bytes) else {
+        return Vec::new();
+    };
+
+    let has_mdat = res.blocks.iter().any(|b| &b.block_type == b"MDAT");
+    let target_tag: &[u8; 4] = if has_mdat { b"MDAT" } else { b"DATA" };
+    let mut out = Vec::new();
+
+    for block in &res.blocks {
+        if &block.block_type != target_tag {
+            continue;
+        }
+        let end = block.offset.saturating_add(block.size);
+        if end > resource_bytes.len() {
+            continue;
+        }
+        let slice = &resource_bytes[block.offset..end];
+        let Ok(doc) = heatel::kv3::decode(slice) else {
+            continue;
+        };
+        let Ok(json) = serde_json::to_value(&doc) else {
+            continue;
+        };
+        collect_draw_calls_from_value(&json, &mut out);
+    }
+
+    out
+}
+
+fn collect_draw_calls_from_value(val: &Value, out: &mut Vec<DrawCallMeta>) {
+    let Some(root) = unwrap_kv3_root(val) else {
+        return;
+    };
+    let Some(scene_objs) = root.get("m_sceneObjects").and_then(|v| v.as_array()) else {
+        return;
+    };
+    for so in scene_objs {
+        let Some(calls) = so.get("m_drawCalls").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for dc in calls {
+            let material = dc
+                .get("m_material")
+                .and_then(|v| v.as_str())
+                .map(normalize_path)
+                .unwrap_or_default();
+            let index_count = dc
+                .get("m_nIndexCount")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            if !material.is_empty() && index_count > 0 {
+                out.push(DrawCallMeta {
+                    material,
+                    index_count,
+                });
+            }
+        }
+    }
+}
+
+/// Zeroes `m_nIndexCount` / `m_nVertexCount` / `m_nStartIndex` for hidden materials inside
+/// `.vmdl_c` (`MDAT`) or `.vmesh_c` (`DATA`) and self-verifies via `heatel::kv3::decode`.
+pub fn patch_model_hide_materials(
+    resource_bytes: &[u8],
+    hidden_materials: &HashSet<String>,
+) -> Result<(Vec<u8>, usize), String> {
+    if hidden_materials.is_empty() {
+        return Ok((resource_bytes.to_vec(), 0));
+    }
+
+    let res = Source2Resource::parse(resource_bytes)?;
+    let has_mdat = res.blocks.iter().any(|b| &b.block_type == b"MDAT");
+    let target_tag: &[u8; 4] = if has_mdat { b"MDAT" } else { b"DATA" };
+
+    let mut new_blocks: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(res.blocks.len());
+    let mut hidden_draw_calls = 0usize;
+
+    for block in &res.blocks {
+        let end = block.offset.saturating_add(block.size);
+        if end > resource_bytes.len() {
+            return Err(format!("Block {} out of bounds", block.name()));
+        }
+        let raw_slice = &resource_bytes[block.offset..end];
+
+        if &block.block_type == target_tag {
+            if let Ok(doc) = heatel::kv3::decode(raw_slice) {
+                if let Ok(mut json) = serde_json::to_value(&doc) {
+                    let count = zero_hidden_draw_calls(&mut json, hidden_materials);
+                    if count > 0 {
+                        let guid = extract_format_guid(raw_slice);
+                        let root_val = unwrap_kv3_root(&json).unwrap_or(&json);
+                        let encoded = encode_kv3_v4(root_val, guid)?;
+                        heatel::kv3::decode(&encoded).map_err(|e| {
+                            format!("Self-verification of patched KV3 block failed: {e}")
+                        })?;
+                        hidden_draw_calls += count;
+                        new_blocks.push((block.block_type, encoded));
+                        continue;
+                    }
+                }
+            }
+        }
+
+        new_blocks.push((block.block_type, raw_slice.to_vec()));
+    }
+
+    if hidden_draw_calls == 0 {
+        return Ok((resource_bytes.to_vec(), 0));
+    }
+
+    let streaming = res.streaming_data(resource_bytes);
+    let rebuilt = rebuild_resource_container(res.version, &new_blocks, streaming);
+    Ok((rebuilt, hidden_draw_calls))
+}
+
+fn zero_hidden_draw_calls(val: &mut Value, hidden_materials: &HashSet<String>) -> usize {
+    let Some(root) = unwrap_kv3_root_mut(val) else {
+        return 0;
+    };
+    let Some(scene_objs) = root.get_mut("m_sceneObjects").and_then(|v| v.as_array_mut()) else {
+        return 0;
+    };
+    let mut patched = 0usize;
+
+    for so in scene_objs {
+        let Some(calls) = so.get_mut("m_drawCalls").and_then(|v| v.as_array_mut()) else {
+            continue;
+        };
+        for dc in calls {
+            let mat = dc
+                .get("m_material")
+                .and_then(|v| v.as_str())
+                .map(normalize_path)
+                .unwrap_or_default();
+            if mat.is_empty() || !material_matches_hidden(&mat, hidden_materials) {
+                continue;
+            }
+            if let Some(obj) = dc.as_object_mut() {
+                if obj.contains_key("m_nIndexCount") {
+                    obj.insert("m_nIndexCount".to_string(), Value::from(0i64));
+                }
+                if obj.contains_key("m_nStartIndex") {
+                    obj.insert("m_nStartIndex".to_string(), Value::from(0i64));
+                }
+                if obj.contains_key("m_nVertexCount") {
+                    obj.insert("m_nVertexCount".to_string(), Value::from(0i64));
+                }
+                patched += 1;
+            }
+        }
+    }
+    patched
+}
+
 fn material_matches_hidden(mat_path: &str, hidden: &HashSet<String>) -> bool {
     let norm = normalize_path(mat_path).trim_end_matches("_c").to_string();
     let stem = norm
@@ -69,7 +243,7 @@ impl Kv3V4Writer {
     fn new() -> Self {
         Self {
             bytes1: Vec::new(),
-            bytes4: vec![0], // slot 0 reserved for final string_count
+            bytes4: vec![0],
             bytes8: Vec::new(),
             types: Vec::new(),
             strings: Vec::new(),
@@ -128,7 +302,7 @@ impl Kv3V4Writer {
             Value::String(s) => {
                 if looks_like_resource_path(s) {
                     self.types.push(6 | 0x80);
-                    self.types.push(1); // KVFlag::Resource
+                    self.types.push(1);
                 } else {
                     self.types.push(6);
                 }
@@ -184,9 +358,9 @@ impl Kv3V4Writer {
         let mut out = Vec::with_capacity(72 + payload.len());
         out.extend_from_slice(&KV3_MAGIC_V4.to_le_bytes());
         out.extend_from_slice(&format_guid);
-        out.extend_from_slice(&0u32.to_le_bytes()); // compressionMethod = Uncompressed
-        out.extend_from_slice(&0u16.to_le_bytes()); // compressionDictionaryId
-        out.extend_from_slice(&0u16.to_le_bytes()); // compressionFrameSize
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&(self.bytes1.len() as u32).to_le_bytes());
         out.extend_from_slice(&(self.bytes4.len() as u32).to_le_bytes());
         out.extend_from_slice(&(self.bytes8.len() as u32).to_le_bytes());
@@ -195,10 +369,10 @@ impl Kv3V4Writer {
         out.extend_from_slice(&self.count_arrays.to_le_bytes());
         out.extend_from_slice(&uncompressed_size.to_le_bytes());
         out.extend_from_slice(&uncompressed_size.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes()); // countBlocks
-        out.extend_from_slice(&0u32.to_le_bytes()); // sizeBinaryBlobs
-        out.extend_from_slice(&0u32.to_le_bytes()); // countBytes2 (v4)
-        out.extend_from_slice(&0u32.to_le_bytes()); // sizeBlockCompressedSizes (v4)
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&payload);
         Ok(out)
     }
