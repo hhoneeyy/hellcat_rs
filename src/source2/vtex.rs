@@ -53,6 +53,55 @@ pub struct DecodedTexture {
     pub format: VTexFormat,
     pub mip_count: u8,
     pub rgba: Vec<u8>,
+    pub alpha_min: u8,
+    pub alpha_max: u8,
+}
+
+impl DecodedTexture {
+    pub fn from_rgba(
+        width: u32,
+        height: u32,
+        format: VTexFormat,
+        mip_count: u8,
+        rgba: Vec<u8>,
+    ) -> Self {
+        let mut alpha_min = 255u8;
+        let mut alpha_max = 0u8;
+        for px in rgba.chunks_exact(4) {
+            alpha_min = alpha_min.min(px[3]);
+            alpha_max = alpha_max.max(px[3]);
+        }
+        Self {
+            width,
+            height,
+            format,
+            mip_count,
+            rgba,
+            alpha_min,
+            alpha_max,
+        }
+    }
+
+    /// Downscales large textures (e.g. 2048x2048 -> 512x512) for fast 60 FPS preview dragging.
+    pub fn downscale_for_preview(&self, max_dim: u32) -> (u32, u32, Vec<u8>) {
+        if self.width <= max_dim && self.height <= max_dim {
+            return (self.width, self.height, self.rgba.clone());
+        }
+        let scale = (max_dim as f32) / (self.width.max(self.height) as f32);
+        let nw = ((self.width as f32) * scale).round().max(1.0) as u32;
+        let nh = ((self.height as f32) * scale).round().max(1.0) as u32;
+        let mut out = vec![0u8; (nw * nh * 4) as usize];
+        for y in 0..nh {
+            let sy = ((y as u64 * self.height as u64) / nh as u64) as usize;
+            for x in 0..nw {
+                let sx = ((x as u64 * self.width as u64) / nw as u64) as usize;
+                let si = (sy * self.width as usize + sx) * 4;
+                let di = (y as usize * nw as usize + x as usize) * 4;
+                out[di..di + 4].copy_from_slice(&self.rgba[si..si + 4]);
+            }
+        }
+        (nw, nh, out)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -64,7 +113,6 @@ pub struct ColorAdjustParams {
     pub tint_strength: f32,
     pub colorize_enabled: bool,
     pub colorize_hex: String,
-    /// Compensates for Source 2 material `g_vColorTint` multiplying the texture in-game.
     pub material_tint: [f32; 3],
 }
 
@@ -107,7 +155,7 @@ pub fn decode_vtex(data: &[u8]) -> Result<DecodedTexture, String> {
         return Err("VTEX has zero dimensions".to_string());
     }
 
-    // Parse ExtraData entries for LZ4-compressed mip sizes (extra_type == 4)
+    // Parse ExtraData entries for LZ4-compressed mip sizes (VTexExtraData::COMPRESSED_MIP_SIZE == 4)
     let mut compressed_mips: Option<Vec<usize>> = None;
     let extra_table_start = (base + 32).saturating_add(extra_offset_rel);
     for i in 0..extra_count.min(32) {
@@ -123,7 +171,7 @@ pub fn decode_vtex(data: &[u8]) -> Result<DecodedTexture, String> {
             let mips_rel = u32_le(data, abs + 4) as usize;
             let count = u32_le(data, abs + 8) as usize;
             let mips_start = (abs + 4).saturating_add(mips_rel);
-            if compression_flag == 1 && mips_start + count * 4 <= data.len() {
+            if compression_flag == 1 && count > 0 && mips_start + count * 4 <= data.len() {
                 let mut sizes = Vec::with_capacity(count);
                 for m in 0..count {
                     sizes.push(u32_le(data, mips_start + m * 4) as usize);
@@ -133,49 +181,61 @@ pub fn decode_vtex(data: &[u8]) -> Result<DecodedTexture, String> {
         }
     }
 
-    let streaming = res.streaming_data(data);
+    // Pixel data sits after FileSize, or after DATA block if FileSize spans the whole file
+    let mut streaming = res.streaming_data(data);
+    if streaming.is_empty() {
+        let after_data = (data_block.offset + data_block.size).min(data.len());
+        streaming = &data[after_data..];
+    }
     if streaming.is_empty() {
         return Err("VTEX has no embedded pixel data".to_string());
     }
 
-    // PNG-backed VTEX formats (common for Deadlock portraits/HUD textures)
     if matches!(format, VTexFormat::PngRgba8888 | VTexFormat::PngDxt5) {
         let png_slice = find_png_slice(streaming).unwrap_or(streaming);
         let img = image::load_from_memory(png_slice)
             .map_err(|e| format!("Failed decoding PNG VTEX: {e}"))?
             .to_rgba8();
-        return Ok(DecodedTexture {
-            width: img.width(),
-            height: img.height(),
+        return Ok(DecodedTexture::from_rgba(
+            img.width(),
+            img.height(),
             format,
             mip_count,
-            rgba: img.into_raw(),
-        });
+            img.into_raw(),
+        ));
     }
 
     let uncompressed_mip0_size = mip_byte_size(width, height, format)
         .ok_or_else(|| format!("Unsupported VTEX format: {}", format.label()))?;
 
-    // Extract mip 0 bytes (mips are stored smallest-to-largest in streaming data, so mip 0 is last)
+    // Mip 0 is stored LAST in Source 2 streaming data (smallest mip first, largest mip last).
+    // Always try slicing from the END of streaming first so FALLBACK_BITS/metadata cannot shift the offset.
     let raw_mip0: Vec<u8> = if let Some(ref comp_sizes) = compressed_mips {
-        if comp_sizes.is_empty() {
-            return Err("Empty compressed mip table".to_string());
-        }
         let mip0_comp_len = comp_sizes[0];
-        let smaller_mips_total: usize = comp_sizes.iter().skip(1).sum();
-        let slice = if smaller_mips_total + mip0_comp_len <= streaming.len() {
-            &streaming[smaller_mips_total..smaller_mips_total + mip0_comp_len]
-        } else if mip0_comp_len <= streaming.len() {
-            &streaming[streaming.len() - mip0_comp_len..]
-        } else {
-            return Err("Compressed mip0 slice out of bounds".to_string());
-        };
+        if mip0_comp_len == 0 || mip0_comp_len > streaming.len() {
+            return Err(format!(
+                "Invalid compressed mip0 size ({mip0_comp_len} > {} bytes)",
+                streaming.len()
+            ));
+        }
 
+        let end_slice = &streaming[streaming.len() - mip0_comp_len..];
         if mip0_comp_len < uncompressed_mip0_size {
-            lz4_flex::block::decompress(slice, uncompressed_mip0_size)
-                .map_err(|e| format!("LZ4 decompression failed: {e}"))?
+            match lz4_flex::block::decompress(end_slice, uncompressed_mip0_size) {
+                Ok(buf) => buf,
+                Err(end_err) => {
+                    let smaller_total: usize = comp_sizes.iter().skip(1).sum();
+                    if smaller_total + mip0_comp_len <= streaming.len() {
+                        let alt = &streaming[smaller_total..smaller_total + mip0_comp_len];
+                        lz4_flex::block::decompress(alt, uncompressed_mip0_size)
+                            .map_err(|e| format!("LZ4 mip0 decompress failed: {e} (end: {end_err})"))?
+                    } else {
+                        return Err(format!("LZ4 mip0 decompress failed: {end_err}"));
+                    }
+                }
+            }
         } else {
-            slice.to_vec()
+            end_slice[..uncompressed_mip0_size].to_vec()
         }
     } else {
         if uncompressed_mip0_size > streaming.len() {
@@ -188,14 +248,7 @@ pub fn decode_vtex(data: &[u8]) -> Result<DecodedTexture, String> {
     };
 
     let rgba = decode_mip_to_rgba(&raw_mip0, width as usize, height as usize, format)?;
-
-    Ok(DecodedTexture {
-        width,
-        height,
-        format,
-        mip_count,
-        rgba,
-    })
+    Ok(DecodedTexture::from_rgba(width, height, format, mip_count, rgba))
 }
 
 fn find_png_slice(buf: &[u8]) -> Option<&[u8]> {
@@ -250,7 +303,6 @@ fn decode_mip_to_rgba(
             };
             res.map_err(|e| format!("BCn decode failed ({}): {e}", fmt.label()))?;
 
-            // texture2ddecoder packs pixels as 0xAARRGGBB -> to_le_bytes() is [B, G, R, A]
             let mut rgba = Vec::with_capacity(w * h * 4);
             for px in argb {
                 let [b, g, r, a] = px.to_le_bytes();
@@ -272,49 +324,56 @@ pub fn encode_vtex_rgba8888(width: u16, height: u16, rgba: &[u8]) -> Result<Vec<
         ));
     }
 
-    // 16-byte resource header + 12-byte single DATA block index + 40-byte VTEX DATA header = 68 bytes
     let structured_size: u32 = 68;
     let mut out = Vec::with_capacity(structured_size as usize + rgba.len());
 
-    // Resource header (16 bytes)
-    out.extend_from_slice(&structured_size.to_le_bytes()); // FileSize (structured blocks only)
-    out.extend_from_slice(&12u16.to_le_bytes()); // HeaderVersion
-    out.extend_from_slice(&1u16.to_le_bytes()); // Version (VTEX)
-    out.extend_from_slice(&8u32.to_le_bytes()); // BlockOffset (relative to 0x08 -> 0x10)
-    out.extend_from_slice(&1u32.to_le_bytes()); // BlockCount = 1
+    out.extend_from_slice(&structured_size.to_le_bytes());
+    out.extend_from_slice(&12u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&8u32.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
 
-    // Block index entry (12 bytes at 0x10..0x1C)
     out.extend_from_slice(b"DATA");
-    out.extend_from_slice(&8u32.to_le_bytes()); // Offset relative to 0x14 -> 0x1C
-    out.extend_from_slice(&40u32.to_le_bytes()); // DATA block size = 40
+    out.extend_from_slice(&8u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
 
-    // VTEX DATA header (40 bytes at 0x1C..0x44)
-    out.extend_from_slice(&1u16.to_le_bytes()); // version = 1
-    out.extend_from_slice(&0u16.to_le_bytes()); // flags = 0
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
     for f in [0.5f32, 0.5, 0.5, 1.0] {
-        out.extend_from_slice(&f.to_le_bytes()); // reflectivity
+        out.extend_from_slice(&f.to_le_bytes());
     }
     out.extend_from_slice(&width.to_le_bytes());
     out.extend_from_slice(&height.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes()); // depth = 1
-    out.push(4u8); // VTexFormat::RGBA8888 = 4
-    out.push(1u8); // mip_count = 1
-    out.extend_from_slice(&(width.max(height) as u32).to_le_bytes()); // picmip0_res
-    out.extend_from_slice(&0u32.to_le_bytes()); // extra_data_offset
-    out.extend_from_slice(&0u32.to_le_bytes()); // extra_data_count
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.push(4u8); // RGBA8888
+    out.push(1u8); // 1 mip
+    out.extend_from_slice(&(width.max(height) as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
 
-    debug_assert_eq!(out.len(), structured_size as usize);
     out.extend_from_slice(rgba);
     Ok(out)
 }
 
-/// Applies HSV / Brightness / Tint OR Exact-Hex Colorize (with material-tint compensation).
+/// Builds a tiny 4x4 fully transparent `.vtex_c` for hiding a material/part in-game via Overlay VPK.
+pub fn encode_transparent_4x4_vtex() -> Vec<u8> {
+    encode_vtex_rgba8888(4, 4, &[0u8; 4 * 4 * 4]).unwrap_or_default()
+}
+
+/// Forces alpha = 255 for display preview so Source 2 mask-alpha textures (alpha=0) remain visible.
+pub fn make_opaque_preview(rgba: &[u8]) -> Vec<u8> {
+    let mut out = rgba.to_vec();
+    for px in out.chunks_exact_mut(4) {
+        px[3] = 255;
+    }
+    out
+}
+
 pub fn apply_color_adjust(rgba: &[u8], params: &ColorAdjustParams) -> Vec<u8> {
     let mut out = rgba.to_vec();
 
     if params.colorize_enabled {
         if let Some([tr, tg, tb]) = parse_hex_rgb(&params.colorize_hex) {
-            // Compensate for Source 2 material tint multiplication: final = tex * mat_tint
             let target = [
                 (tr / params.material_tint[0].max(0.05)).clamp(0.0, 1.0),
                 (tg / params.material_tint[1].max(0.05)).clamp(0.0, 1.0),
@@ -322,16 +381,15 @@ pub fn apply_color_adjust(rgba: &[u8], params: &ColorAdjustParams) -> Vec<u8> {
             ];
             let (th, ts, tv) = rgb_to_hsv(target[0], target[1], target[2]);
 
-            // Measure average luminance of opaque pixels so average pixel hits the exact target
             let mut sum_v = 0.0f64;
             let mut count = 0u64;
             for px in rgba.chunks_exact(4) {
-                if px[3] > 16 {
-                    let (_, _, v) = rgb_to_hsv(
-                        px[0] as f32 / 255.0,
-                        px[1] as f32 / 255.0,
-                        px[2] as f32 / 255.0,
-                    );
+                let (_, _, v) = rgb_to_hsv(
+                    px[0] as f32 / 255.0,
+                    px[1] as f32 / 255.0,
+                    px[2] as f32 / 255.0,
+                );
+                if v > 0.02 {
                     sum_v += v as f64;
                     count += 1;
                 }
