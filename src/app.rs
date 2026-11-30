@@ -1790,8 +1790,8 @@ impl HellcatApp {
 
                 ui.label("gameinfo.gi Status:");
                 ui.horizontal(|ui| {
-                    if let Some(ref dir) = self.state.settings.deadlock_dir {
-                        match deadlock::is_gameinfo_patched(dir) {
+                    if let Some(dir) = self.state.settings.deadlock_dir.clone() {
+                        match deadlock::is_gameinfo_patched(&dir) {
                             Ok(true) => ui.label(
                                 RichText::new("Patched (citadel/addons active)")
                                     .color(Color32::from_rgb(120, 215, 165)),
@@ -1800,13 +1800,13 @@ impl HellcatApp {
                             Err(e) => ui.label(RichText::new(e).color(Color32::from_rgb(245, 110, 110))),
                         };
                         if ui.button("Patch Now").clicked() {
-                            match deadlock::patch_gameinfo(dir, true) {
+                            match deadlock::patch_gameinfo(&dir, true) {
                                 Ok(msg) => self.set_status(msg, false),
                                 Err(e) => self.set_status(e, true),
                             }
                         }
                         if ui.button("Restore Vanilla").clicked() {
-                            match deadlock::patch_gameinfo(dir, false) {
+                            match deadlock::patch_gameinfo(&dir, false) {
                                 Ok(msg) => self.set_status(msg, false),
                                 Err(e) => self.set_status(e, true),
                             }
