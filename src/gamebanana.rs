@@ -8,7 +8,6 @@ use url::Url;
 
 pub const DEADLOCK_GAME_ID: u64 = 20948;
 
-/// Security policy: only allow downloads from gamebanana.com hosts.
 pub fn validate_gamebanana_url(raw: &str) -> Result<Url, String> {
     let parsed = Url::parse(raw).map_err(|e| format!("Invalid URL: {e}"))?;
     if parsed.scheme() != "https" {
@@ -34,7 +33,6 @@ pub struct OneClickRequest {
     pub id: u64,
 }
 
-/// Parses 1-click links such as `hellcat-rs://https://gamebanana.com/dl/12345,Mod,67890`
 pub fn parse_one_click_url(arg: &str) -> Option<OneClickRequest> {
     let stripped = arg
         .strip_prefix("hellcat-rs://")
@@ -98,6 +96,12 @@ pub struct GbPreviewMedia {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
+pub struct GbPreviewContent {
+    #[serde(default)]
+    pub screenshot: Option<GbImage>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
 pub struct GbRootCategory {
     #[serde(rename = "_sName", default)]
     pub name: String,
@@ -125,17 +129,19 @@ pub struct GbModSummary {
     pub submitter: GbSubmitter,
     #[serde(rename = "_aPreviewMedia", default)]
     pub preview_media: GbPreviewMedia,
+    #[serde(rename = "_aPreviewContent", default)]
+    pub preview_content: GbPreviewContent,
     #[serde(rename = "_aRootCategory", default)]
     pub root_category: GbRootCategory,
 }
 
 impl GbModSummary {
     pub fn thumbnail(&self) -> Option<String> {
-        self.preview_media.images.first().and_then(|i| i.thumb_url())
-    }
-
-    pub fn effective_updated(&self) -> u64 {
-        self.date_updated.max(self.date_modified)
+        self.preview_media
+            .images
+            .first()
+            .and_then(|i| i.thumb_url())
+            .or_else(|| self.preview_content.screenshot.as_ref().and_then(|i| i.thumb_url()))
     }
 }
 
@@ -192,7 +198,6 @@ impl GbModDetail {
         strip_html(&self.text_html)
     }
 
-    /// Respects explicit GameBanana "no modifications/derivatives" license flags.
     pub fn allows_customize(&self) -> bool {
         if let Some(no_list) = self.license_checklist.get("no").and_then(|v| v.as_array()) {
             for item in no_list {
@@ -235,7 +240,7 @@ pub struct GameBananaClient {
 impl GameBananaClient {
     pub fn new() -> Self {
         let http = Client::builder()
-            .user_agent("hellcat-rs/0.1.0 (Deadlock Mod Launcher)")
+            .user_agent("hellcat-rs/0.2.0 (Deadlock Mod Launcher)")
             .gzip(true)
             .timeout(Duration::from_secs(30))
             .build()
@@ -250,20 +255,38 @@ impl GameBananaClient {
         search: &str,
         page: u32,
     ) -> Result<Vec<GbModSummary>, String> {
-        let mut url = Url::parse(&format!(
-            "https://gamebanana.com/apiv11/Game/{DEADLOCK_GAME_ID}/Subfeed"
-        ))
-        .map_err(|e| format!("URL build error: {e}"))?;
-
-        {
-            let mut q = url.query_pairs_mut();
-            q.append_pair("_nPage", &page.max(1).to_string());
-            q.append_pair("_sSort", sort);
-            q.append_pair("_csvModelInclusions", section);
-            if !search.trim().is_empty() {
-                q.append_pair("_sName", search.trim());
+        let trimmed_search = search.trim();
+        let url = if !trimmed_search.is_empty() {
+            let mut u = Url::parse("https://gamebanana.com/apiv11/Util/Search/Results")
+                .map_err(|e| format!("URL build error: {e}"))?;
+            {
+                let mut q = u.query_pairs_mut();
+                q.append_pair("_sModelName", section);
+                q.append_pair("_idGameRow", &DEADLOCK_GAME_ID.to_string());
+                q.append_pair("_sOrder", "best_match");
+                q.append_pair("_sSearchString", trimmed_search);
+                q.append_pair("_nPage", &page.max(1).to_string());
+                q.append_pair("_nPerpage", "15");
             }
-        }
+            u
+        } else {
+            let safe_sort = match sort {
+                "new" | "updated" | "default" => sort,
+                _ => "default",
+            };
+            let mut u = Url::parse(&format!(
+                "https://gamebanana.com/apiv11/Game/{DEADLOCK_GAME_ID}/Subfeed"
+            ))
+            .map_err(|e| format!("URL build error: {e}"))?;
+            {
+                let mut q = u.query_pairs_mut();
+                q.append_pair("_nPage", &page.max(1).to_string());
+                q.append_pair("_nPerpage", "15");
+                q.append_pair("_sSort", safe_sort);
+                q.append_pair("_csvModelInclusions", section);
+            }
+            u
+        };
 
         let resp = self
             .http
@@ -277,7 +300,7 @@ impl GameBananaClient {
 
         let parsed: SubfeedResponse = resp
             .json()
-            .map_err(|e| format!("Failed decoding GameBanana subfeed JSON: {e}"))?;
+            .map_err(|e| format!("Failed decoding GameBanana JSON: {e}"))?;
         Ok(parsed.records)
     }
 
@@ -316,8 +339,6 @@ impl GameBananaClient {
             .map_err(|e| format!("Image read error: {e}"))
     }
 
-    /// Downloads a GameBanana file and safely extracts ONLY `.vpk`, `.cfg`, and `video.txt`.
-    /// Never extracts or executes `.exe`, `.dll`, `.bat`, `.sh`, or scripts.
     pub fn download_and_extract(
         &self,
         download_url: &str,
@@ -353,7 +374,6 @@ impl GameBananaClient {
     }
 }
 
-/// Safely extracts `.vpk`, `.cfg`, and `video.txt` from a local or downloaded file/archive.
 pub fn extract_mod_file(src_path: &Path, dest_dir: &Path) -> Result<Vec<PathBuf>, String> {
     fs::create_dir_all(dest_dir).map_err(|e| format!("Failed creating dest dir: {e}"))?;
     let lower_name = src_path
@@ -384,7 +404,7 @@ pub fn extract_mod_file(src_path: &Path, dest_dir: &Path) -> Result<Vec<PathBuf>
 
     if lower_name.ends_with(".rar") {
         return Err(
-            "RAR archives use a proprietary format. Please extract the .vpk manually and use 'Import Local Mod'."
+            "RAR archives use a proprietary format. Extract the .vpk manually and use 'Import Local Mod'."
                 .to_string(),
         );
     }
@@ -413,7 +433,6 @@ fn extract_zip_safe(zip_path: &Path, dest_dir: &Path) -> Result<Vec<PathBuf>, St
         if entry.is_dir() {
             continue;
         }
-        // Zip-Slip protection: enclosed_name() rejects `..` and absolute paths.
         let safe_rel = match entry.enclosed_name() {
             Some(p) => p.to_path_buf(),
             None => continue,
@@ -446,10 +465,9 @@ fn extract_7z_safe(archive_path: &Path, dest_dir: &Path) -> Result<Vec<PathBuf>,
     let _ = fs::remove_dir_all(&staging);
     fs::create_dir_all(&staging).map_err(|e| format!("Failed creating 7z staging dir: {e}"))?;
 
-    let res = sevenz_rust2::decompress_file(archive_path, &staging)
-        .map_err(|e| format!("Failed extracting 7z archive: {e}"));
-
-    if let Err(err) = res {
+    if let Err(err) = sevenz_rust2::decompress_file(archive_path, &staging)
+        .map_err(|e| format!("Failed extracting 7z archive: {e}"))
+    {
         let _ = fs::remove_dir_all(&staging);
         return Err(err);
     }
