@@ -8,11 +8,12 @@ use crate::models::{
     VpkSummary,
 };
 use crate::source2::gl_viewport::{draw_gl_viewport, CameraState, GlModelRenderer};
+use crate::source2::kv3_patcher;
 use crate::source2::model_loader::{self, LoadedModel};
 use crate::source2::resource::Source2Resource;
 use crate::source2::vtex::{
-    apply_color_adjust, decode_vtex, encode_transparent_4x4_vtex, encode_vtex_rgba8888,
-    make_opaque_preview, parse_hex_rgb, ColorAdjustParams, DecodedTexture,
+    apply_color_adjust, decode_vtex, encode_vtex_rgba8888, make_opaque_preview, parse_hex_rgb,
+    ColorAdjustParams, DecodedTexture,
 };
 use crate::vpk::{self, VpkArchive};
 use eframe::egui::{
@@ -48,6 +49,7 @@ enum LockerFilter {
 #[derive(Debug, Clone)]
 struct SubMeshUiInfo {
     name: String,
+    material_name: String,
     vtex_path: Option<String>,
     triangles: usize,
 }
@@ -90,7 +92,7 @@ pub struct HellcatApp {
     gb_thumbs: HashMap<String, TextureHandle>,
     gb_thumbs_requested: HashSet<String>,
 
-    // Preview & Customize (real Source 2 OpenGL renderer + VTEX colorizer)
+    // Preview & Customize (real Source 2 OpenGL renderer + KV3 patcher + VTEX colorizer)
     gl_renderer: Option<Arc<Mutex<GlModelRenderer>>>,
     camera: CameraState,
     custom_mod_id: Option<String>,
@@ -362,11 +364,21 @@ impl HellcatApp {
                                 .iter()
                                 .map(|s| SubMeshUiInfo {
                                     name: s.name.clone(),
+                                    material_name: s.material_name.clone(),
                                     vtex_path: s.vtex_path.clone(),
                                     triangles: s.indices.len() / 3,
                                 })
                                 .collect();
                             self.custom_hidden_submeshes.clear();
+                            if let Some(m) = self.state.mods.iter().find(|m| m.id == mod_id) {
+                                for (i, sm) in self.custom_submeshes.iter().enumerate() {
+                                    if m.hidden_parts.contains(&sm.material_name)
+                                        || m.hidden_parts.contains(&sm.name)
+                                    {
+                                        self.custom_hidden_submeshes.insert(i);
+                                    }
+                                }
+                            }
                             self.camera.zoom = 1.0;
                             self.camera.pan_y = 0.0;
 
@@ -656,7 +668,6 @@ impl HellcatApp {
         }
 
         if let Some(m) = self.state.mods.iter().find(|m| m.id == mod_id).cloned() {
-            // Prefer the main hero `.vmdl_c` (shortest path not containing weapon/prop/fx)
             let chosen_mdl = pick_primary_model(&m.summary.model_files);
             self.custom_selected_model = chosen_mdl.clone();
 
@@ -764,7 +775,6 @@ impl HellcatApp {
             Some(ctx.load_texture("custom_vtex_preview", img, Default::default()));
         self.custom_params_dirty = false;
 
-        // Live-update the OpenGL 3D model texture as sliders move!
         if let (Some(tex_path), Some(ref gl_r)) = (&self.custom_selected_tex_path, &self.gl_renderer) {
             if let Ok(mut guard) = gl_r.lock() {
                 guard.queue_texture_override(tex_path.clone(), w, h, make_opaque_preview(&adjusted));
@@ -779,7 +789,6 @@ impl HellcatApp {
         let Some(ref decoded) = self.custom_decoded_tex else {
             return;
         };
-        // Full-resolution encode preserving original alpha channel
         let adjusted = apply_color_adjust(&decoded.rgba, &self.custom_color_params);
         match encode_vtex_rgba8888(decoded.width as u16, decoded.height as u16, &adjusted) {
             Ok(encoded) => {
@@ -800,25 +809,71 @@ impl HellcatApp {
         let Some(mod_id) = self.custom_mod_id.clone() else {
             return;
         };
-        if self.custom_staged_overrides.is_empty() {
+
+        let hidden_materials: HashSet<String> = self
+            .custom_hidden_submeshes
+            .iter()
+            .filter_map(|&i| self.custom_submeshes.get(i))
+            .map(|sm| sm.material_name.clone())
+            .collect();
+
+        if self.custom_staged_overrides.is_empty() && hidden_materials.is_empty() {
             self.stage_current_texture_override();
         }
-        if self.custom_staged_overrides.is_empty() {
-            self.set_status("No texture edits staged to save.", true);
+
+        let mut overlay_files = self.custom_staged_overrides.clone();
+        let tex_count = overlay_files.len();
+        let mut hidden_calls = 0usize;
+
+        if !hidden_materials.is_empty() && !self.custom_model_label.is_empty() {
+            let mod_vpks: Vec<PathBuf> = self
+                .state
+                .mods
+                .iter()
+                .find(|m| m.id == mod_id)
+                .map(|m| m.files.clone())
+                .unwrap_or_default();
+            let dl_dir = self.state.settings.deadlock_dir.clone();
+            let resources = model_loader::collect_patchable_model_resources(
+                &mod_vpks,
+                dl_dir.as_deref(),
+                &self.custom_model_label,
+            );
+
+            for (res_path, raw_bytes) in resources {
+                match kv3_patcher::patch_model_hide_materials(&raw_bytes, &hidden_materials) {
+                    Ok((patched, count)) if count > 0 => {
+                        overlay_files.insert(res_path, patched);
+                        hidden_calls += count;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        self.set_status(format!("Failed patching '{res_path}': {e}"), true);
+                        return;
+                    }
+                }
+            }
+        }
+
+        if overlay_files.is_empty() {
+            self.set_status(
+                "No texture edits or hidden mesh parts matched for overlay export.",
+                true,
+            );
             return;
         }
 
         let overlay_path = self.overlays_dir.join(format!("{mod_id}_overlay.vpk"));
-        match vpk::write_single_file_vpk(&overlay_path, &self.custom_staged_overrides) {
+        match vpk::write_single_file_vpk(&overlay_path, &overlay_files) {
             Ok(()) => {
                 if let Some(m) = self.state.mods.iter_mut().find(|m| m.id == mod_id) {
                     m.has_overlay = true;
+                    m.hidden_parts = hidden_materials.into_iter().collect();
                 }
                 self.save_state();
                 self.set_status(
                     format!(
-                        "Saved non-destructive Overlay VPK ({} texture(s)). Click 'Deploy Mods' to apply in-game!",
-                        self.custom_staged_overrides.len()
+                        "Saved Overlay VPK ({tex_count} texture(s), {hidden_calls} hidden draw call(s)). Click 'Deploy Mods' to apply in-game!"
                     ),
                     false,
                 );
@@ -832,8 +887,10 @@ impl HellcatApp {
         let _ = fs::remove_file(&overlay_path);
         if let Some(m) = self.state.mods.iter_mut().find(|m| m.id == mod_id) {
             m.has_overlay = false;
+            m.hidden_parts.clear();
         }
         self.custom_staged_overrides.clear();
+        self.custom_hidden_submeshes.clear();
         self.save_state();
         self.set_status("Removed Overlay VPK; original mod untouched.", false);
     }
@@ -1541,9 +1598,13 @@ impl HellcatApp {
                     self.delete_overlay_vpk(&m.id);
                 }
                 ui.label(
-                    RichText::new(format!("{} staged", self.custom_staged_overrides.len()))
-                        .small()
-                        .weak(),
+                    RichText::new(format!(
+                        "{} hidden part(s) · {} staged tex",
+                        self.custom_hidden_submeshes.len(),
+                        self.custom_staged_overrides.len()
+                    ))
+                    .small()
+                    .weak(),
                 );
             }
         });
@@ -1568,14 +1629,12 @@ impl HellcatApp {
             ui.vertical_centered(|ui| {
                 ui.add_space(60.0);
                 ui.heading("Select a VPK Mod to Preview & Customize");
-                ui.label("Loads real Source 2 .vmdl_c 3D meshes + .vtex_c textures with live recoloring and non-destructive Overlay VPK export.");
+                ui.label("Loads real Source 2 .vmdl_c 3D meshes + .vtex_c textures with live recoloring and true in-game mesh part hiding via Overlay VPK.");
             });
             return;
         };
 
-        // Left panel: Textures + Real Model Parts + Camera toggles + RERL
         let mut tex_to_load: Option<String> = None;
-        let mut part_to_hide_ingame: Option<(usize, String)> = None;
 
         egui::SidePanel::left("custom_assets_panel")
             .exact_width(290.0)
@@ -1618,7 +1677,13 @@ impl HellcatApp {
                             for (i, sm) in self.custom_submeshes.iter().enumerate() {
                                 ui.horizontal(|ui| {
                                     let mut visible = !self.custom_hidden_submeshes.contains(&i);
-                                    if ui.checkbox(&mut visible, "").changed() {
+                                    if ui
+                                        .checkbox(&mut visible, "")
+                                        .on_hover_text(
+                                            "Uncheck to hide in 3D & in-game (click Save Overlay VPK)",
+                                        )
+                                        .changed()
+                                    {
                                         if visible {
                                             self.custom_hidden_submeshes.remove(&i);
                                         } else {
@@ -1626,23 +1691,17 @@ impl HellcatApp {
                                         }
                                     }
                                     if ui
-                                        .selectable_label(false, format!("{} ({}t)", sm.name, sm.triangles))
-                                        .on_hover_text("Click to select this part's texture")
+                                        .selectable_label(
+                                            false,
+                                            format!("{} ({}t)", sm.name, sm.triangles),
+                                        )
+                                        .on_hover_text(&sm.material_name)
                                         .clicked()
                                     {
                                         if let Some(ref vp) = sm.vtex_path {
                                             if mod_entry.summary.texture_files.contains(vp) {
                                                 tex_to_load = Some(vp.clone());
                                             }
-                                        }
-                                    }
-                                    if let Some(ref vp) = sm.vtex_path {
-                                        if ui
-                                            .small_button("Hide")
-                                            .on_hover_text("Stage transparent override to hide this part in-game")
-                                            .clicked()
-                                        {
-                                            part_to_hide_ingame = Some((i, vp.clone()));
                                         }
                                     }
                                 });
@@ -1675,17 +1734,7 @@ impl HellcatApp {
         if let Some(t) = tex_to_load {
             self.load_texture_for_customizer(&mod_entry, &t, ctx);
         }
-        if let Some((idx, vtex_path)) = part_to_hide_ingame {
-            self.custom_hidden_submeshes.insert(idx);
-            self.custom_staged_overrides
-                .insert(vtex_path.clone(), encode_transparent_4x4_vtex());
-            self.set_status(
-                format!("Hidden part & staged transparent override for '{vtex_path}'."),
-                false,
-            );
-        }
 
-        // Right panel: VTEX Colorizer + Checkerboard Texture Preview
         egui::SidePanel::right("custom_color_panel")
             .exact_width(345.0)
             .show_inside(ui, |ui| {
@@ -1833,7 +1882,6 @@ impl HellcatApp {
                 });
             });
 
-        // Center: Hardware-Accelerated OpenGL Source 2 Model Viewport
         egui::CentralPanel::default().show_inside(ui, |ui| {
             let avail = ui.available_size();
             let size = Vec2::new(avail.x.max(280.0), avail.y.max(320.0));
