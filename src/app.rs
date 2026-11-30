@@ -1978,13 +1978,13 @@ fn apply_theme(ctx: &egui::Context, theme: LauncherTheme) {
             visuals.panel_fill = Color32::from_rgb(18, 17, 21);
             visuals.window_fill = Color32::from_rgb(24, 22, 27);
             visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(28, 26, 32);
-            visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(54, 46, 52));
+            visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(54, 46, 52));
         }
         LauncherTheme::OccultGold => {
             visuals.panel_fill = Color32::from_rgb(20, 19, 17);
             visuals.window_fill = Color32::from_rgb(28, 26, 22);
             visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(34, 31, 26);
-            visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(68, 59, 44));
+            visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(68, 59, 44));
         }
         LauncherTheme::MidnightSlate => {
             visuals.panel_fill = Color32::from_rgb(15, 20, 28);
