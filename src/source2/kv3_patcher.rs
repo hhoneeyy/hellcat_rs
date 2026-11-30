@@ -1,0 +1,281 @@
+fn material_matches_hidden(mat_path: &str, hidden: &HashSet<String>) -> bool {
+    let norm = normalize_path(mat_path).trim_end_matches("_c").to_string();
+    let stem = norm
+        .rsplit('/')
+        .next()
+        .unwrap_or(&norm)
+        .trim_end_matches(".vmat");
+
+    hidden.iter().any(|h| {
+        let hn = normalize_path(h).trim_end_matches("_c").to_string();
+        let hs = hn
+            .rsplit('/')
+            .next()
+            .unwrap_or(&hn)
+            .trim_end_matches(".vmat");
+        hn == norm || hs == stem
+    })
+}
+
+fn unwrap_kv3_root(val: &Value) -> Option<&Value> {
+    if val.get("m_sceneObjects").is_some() {
+        Some(val)
+    } else if let Some(r) = val.get("root") {
+        Some(r)
+    } else if let Some(d) = val.get("data") {
+        Some(d)
+    } else {
+        Some(val)
+    }
+}
+
+fn unwrap_kv3_root_mut(val: &mut Value) -> Option<&mut Value> {
+    if val.get("m_sceneObjects").is_some() {
+        return Some(val);
+    }
+    if val.get("root").is_some() {
+        return val.get_mut("root");
+    }
+    if val.get("data").is_some() {
+        return val.get_mut("data");
+    }
+    Some(val)
+}
+
+fn extract_format_guid(raw: &[u8]) -> [u8; 16] {
+    if raw.len() >= 20 {
+        let magic = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        if (0x4B56_3301..=0x4B56_3305).contains(&magic) {
+            let mut g = [0u8; 16];
+            g.copy_from_slice(&raw[4..20]);
+            return g;
+        }
+    }
+    GENERIC_FORMAT_GUID
+}
+
+struct Kv3V4Writer {
+    bytes1: Vec<u8>,
+    bytes4: Vec<u32>,
+    bytes8: Vec<u64>,
+    types: Vec<u8>,
+    strings: Vec<String>,
+    string_map: HashMap<String, i32>,
+    count_objects: u16,
+    count_arrays: u16,
+}
+
+impl Kv3V4Writer {
+    fn new() -> Self {
+        Self {
+            bytes1: Vec::new(),
+            bytes4: vec![0], // slot 0 reserved for final string_count
+            bytes8: Vec::new(),
+            types: Vec::new(),
+            strings: Vec::new(),
+            string_map: HashMap::new(),
+            count_objects: 0,
+            count_arrays: 0,
+        }
+    }
+
+    fn intern_string(&mut self, s: &str) -> i32 {
+        if s.is_empty() {
+            return -1;
+        }
+        if let Some(&idx) = self.string_map.get(s) {
+            return idx;
+        }
+        let idx = self.strings.len() as i32;
+        self.strings.push(s.to_string());
+        self.string_map.insert(s.to_string(), idx);
+        idx
+    }
+
+    fn write_value(&mut self, val: &Value) {
+        match val {
+            Value::Null => self.types.push(1),
+            Value::Bool(true) => self.types.push(13),
+            Value::Bool(false) => self.types.push(14),
+            Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    if i == 0 {
+                        self.types.push(15);
+                    } else if i == 1 {
+                        self.types.push(16);
+                    } else if let Ok(i32_v) = i32::try_from(i) {
+                        self.types.push(11);
+                        self.bytes4.push(i32_v as u32);
+                    } else {
+                        self.types.push(3);
+                        self.bytes8.push(i as u64);
+                    }
+                } else if let Some(u) = n.as_u64() {
+                    self.types.push(4);
+                    self.bytes8.push(u);
+                } else {
+                    let f = n.as_f64().unwrap_or(0.0);
+                    if f == 0.0 {
+                        self.types.push(17);
+                    } else if f == 1.0 {
+                        self.types.push(18);
+                    } else {
+                        self.types.push(5);
+                        self.bytes8.push(f.to_bits());
+                    }
+                }
+            }
+            Value::String(s) => {
+                if looks_like_resource_path(s) {
+                    self.types.push(6 | 0x80);
+                    self.types.push(1); // KVFlag::Resource
+                } else {
+                    self.types.push(6);
+                }
+                let idx = self.intern_string(s);
+                self.bytes4.push(idx as u32);
+            }
+            Value::Array(arr) => {
+                self.count_arrays = self.count_arrays.saturating_add(1);
+                self.types.push(8);
+                self.bytes4.push(arr.len() as u32);
+                for item in arr {
+                    self.write_value(item);
+                }
+            }
+            Value::Object(map) => {
+                self.count_objects = self.count_objects.saturating_add(1);
+                self.types.push(9);
+                self.bytes4.push(map.len() as u32);
+                for (k, v) in map {
+                    let key_idx = self.intern_string(k);
+                    self.bytes4.push(key_idx as u32);
+                    self.write_value(v);
+                }
+            }
+        }
+    }
+
+    fn finish(mut self, format_guid: [u8; 16]) -> Result<Vec<u8>, String> {
+        self.bytes4[0] = self.strings.len() as u32;
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&self.bytes1);
+        while payload.len() % 4 != 0 {
+            payload.push(0);
+        }
+        for v in &self.bytes4 {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        while payload.len() % 8 != 0 {
+            payload.push(0);
+        }
+        for v in &self.bytes8 {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        for s in &self.strings {
+            payload.extend_from_slice(s.as_bytes());
+            payload.push(0);
+        }
+        payload.extend_from_slice(&self.types);
+        payload.extend_from_slice(&KV3_TRAILER.to_le_bytes());
+
+        let uncompressed_size = payload.len() as u32;
+        let mut out = Vec::with_capacity(72 + payload.len());
+        out.extend_from_slice(&KV3_MAGIC_V4.to_le_bytes());
+        out.extend_from_slice(&format_guid);
+        out.extend_from_slice(&0u32.to_le_bytes()); // compressionMethod = Uncompressed
+        out.extend_from_slice(&0u16.to_le_bytes()); // compressionDictionaryId
+        out.extend_from_slice(&0u16.to_le_bytes()); // compressionFrameSize
+        out.extend_from_slice(&(self.bytes1.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.bytes4.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.bytes8.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.types.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.count_objects.to_le_bytes());
+        out.extend_from_slice(&self.count_arrays.to_le_bytes());
+        out.extend_from_slice(&uncompressed_size.to_le_bytes());
+        out.extend_from_slice(&uncompressed_size.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // countBlocks
+        out.extend_from_slice(&0u32.to_le_bytes()); // sizeBinaryBlobs
+        out.extend_from_slice(&0u32.to_le_bytes()); // countBytes2 (v4)
+        out.extend_from_slice(&0u32.to_le_bytes()); // sizeBlockCompressedSizes (v4)
+        out.extend_from_slice(&payload);
+        Ok(out)
+    }
+}
+
+fn encode_kv3_v4(root: &Value, format_guid: [u8; 16]) -> Result<Vec<u8>, String> {
+    let mut w = Kv3V4Writer::new();
+    w.write_value(root);
+    w.finish(format_guid)
+}
+
+fn looks_like_resource_path(s: &str) -> bool {
+    let l = s.to_ascii_lowercase();
+    [".vmat", ".vmesh", ".vmdl", ".vtex", ".vsnd", ".vpcf", ".vnmgraph", ".vnmskel", ".vphys", ".vdata"]
+        .iter()
+        .any(|ext| l.ends_with(ext))
+}
+
+fn rebuild_resource_container(version: u16, blocks: &[([u8; 4], Vec<u8>)], streaming: &[u8]) -> Vec<u8> {
+    let table_len = 16 + blocks.len() * 12;
+    let mut data_section = Vec::new();
+    let mut block_offsets = Vec::with_capacity(blocks.len());
+
+    for (_, payload) in blocks {
+        while (table_len + data_section.len()) % 16 != 0 {
+            data_section.push(0);
+        }
+        block_offsets.push(table_len + data_section.len());
+        data_section.extend_from_slice(payload);
+    }
+
+    let file_size = (table_len + data_section.len()) as u32;
+    let mut out = Vec::with_capacity(file_size as usize + streaming.len());
+    out.extend_from_slice(&file_size.to_le_bytes());
+    out.extend_from_slice(&12u16.to_le_bytes());
+    out.extend_from_slice(&version.to_le_bytes());
+    out.extend_from_slice(&8u32.to_le_bytes());
+    out.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
+
+    for (i, (tag, payload)) in blocks.iter().enumerate() {
+        let entry_pos = 16 + i * 12;
+        let rel_offset = (block_offsets[i] - (entry_pos + 4)) as u32;
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&rel_offset.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    }
+
+    out.extend_from_slice(&data_section);
+    out.extend_from_slice(streaming);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn roundtrip_kv3_v4_with_heatel() {
+        let sample = json!({
+            "m_sceneObjects": [{
+                "m_drawCalls": [{
+                    "m_material": "models/heroes_wip/werewolf/materials/werewolf_hoodie.vmat",
+                    "m_nIndexCount": 1234,
+                    "m_nStartIndex": 0,
+                    "m_nVertexCount": 500
+                }]
+            }]
+        });
+        let encoded = encode_kv3_v4(&sample, GENERIC_FORMAT_GUID).expect("encode kv3 v4");
+        let decoded = heatel::kv3::decode(&encoded).expect("heatel must decode our kv3 v4");
+        let back = serde_json::to_value(&decoded).expect("serialize");
+        let calls = &back["m_sceneObjects"][0]["m_drawCalls"];
+        assert_eq!(calls[0]["m_nIndexCount"], 1234);
+        assert_eq!(
+            calls[0]["m_material"],
+            "models/heroes_wip/werewolf/materials/werewolf_hoodie.vmat"
+        );
+    }
+}
