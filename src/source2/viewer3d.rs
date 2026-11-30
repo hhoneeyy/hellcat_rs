@@ -209,8 +209,8 @@ pub fn draw_viewport_3d(
     // Painter's algorithm: farthest first
     projected.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-    let ink_stroke = Stroke::new(1.15, Color32::from_rgba_unmultiplied(15, 14, 18, 220));
-    let wire_stroke = Stroke::new(1.1, Color32::from_rgb(100, 220, 255));
+    let ink_stroke = Stroke::new(1.15_f32, Color32::from_rgba_unmultiplied(15, 14, 18, 220));
+    let wire_stroke = Stroke::new(1.1_f32, Color32::from_rgb(100, 220, 255));
 
     for (_, pts, fill) in projected {
         if state.wireframe {
@@ -228,7 +228,7 @@ pub fn draw_viewport_3d(
     painter.rect_stroke(
         rect,
         CornerRadius::same(8),
-        Stroke::new(1.0, Color32::from_rgb(65, 65, 75)),
+        Stroke::new(1.0_f32, Color32::from_rgb(65, 65, 75)),
         StrokeKind::Inside,
     );
     painter.text(
@@ -257,7 +257,7 @@ fn draw_turntable_grid(painter: &egui::Painter, rect: Rect, state: &Viewport3DSt
         let p = rotate_point(Vec3(a.cos() * 0.85, y, a.sin() * 0.85), state.yaw, state.pitch);
         ring_pts.push(project_point(p, cam_dist, scale, center));
     }
-    painter.add(Shape::closed_line(ring_pts, Stroke::new(1.0, ring_color)));
+    painter.add(Shape::closed_line(ring_pts, Stroke::new(1.0_f32, ring_color)));
 }
 
 fn add_box(faces: &mut Vec<QuadFace>, c: Vec3, s: Vec3, col: [f32; 3], part: &'static str) {
