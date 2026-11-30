@@ -1,11 +1,12 @@
 [package]
 name = "hellcat-rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Cross-platform Rust Deadlock mod launcher, GameBanana browser, VPK analyzer & overlay customizer"
+description = "Cross-platform Rust Deadlock mod launcher, GameBanana browser, Source 2 3D viewer & overlay customizer"
 
 [dependencies]
 eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+bytemuck = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "gzip", "rustls-tls"] }
@@ -17,6 +18,8 @@ rfd = "0.15"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 lz4_flex = "0.11"
 texture2ddecoder = "0.1.2"
+heatel = { version = "0.1.0", default-features = false }
+gltf = { version = "1.4", features = ["names"] }
 open = "5"
 url = "2"
 
