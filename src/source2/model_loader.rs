@@ -1,3 +1,4 @@
+use crate::source2::kv3_patcher::{self, DrawCallMeta};
 use crate::source2::resource::Source2Resource;
 use crate::source2::vtex;
 use crate::vpk::{self, normalize_path, VpkArchive};
