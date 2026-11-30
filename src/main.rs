@@ -11,14 +11,14 @@ mod vpk;
 use eframe::egui;
 
 fn main() -> eframe::Result<()> {
-    // Support optional 1-click install URL argument (e.g. hellcat-rs://https://gamebanana.com/dl/...,Mod,12345)
     let pending_one_click = std::env::args()
         .skip(1)
         .find_map(|arg| gamebanana::parse_one_click_url(&arg));
 
     let options = eframe::NativeOptions {
+        depth_buffer: 24,
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1320.0, 820.0])
+            .with_inner_size([1360.0, 840.0])
             .with_min_inner_size([960.0, 620.0])
             .with_title("HELLCAT-RS — Deadlock Mod Launcher"),
         ..Default::default()
