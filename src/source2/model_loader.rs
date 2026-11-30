@@ -41,7 +41,7 @@ pub struct LoadedModel {
 
 /// Loads a Source 2 `.vmdl_c` from Mod VPKs + Base Deadlock `pak01_dir.vpk` (mod overrides base).
 /// Strips Deadlock ORM materials during `heatel` mesh export so AO/ORM packing never fails,
-/// then resolves each `.vmat_c` -> diffuse `.vtex_c` directly from the merged VPK stack.
+/// maps real `.vmat` names from KV3 draw calls, and resolves each diffuse `.vtex_c`.
 pub fn load_model_from_mod(
     mod_vpks: &[PathBuf],
     requested_model: Option<&str>,
@@ -73,7 +73,6 @@ pub fn load_model_from_mod(
         || format!("Could not read '{model_path}' from mod VPKs or Deadlock pak01_dir.vpk."),
     )?;
 
-    // Gather external `.vmesh_c` geometry files and `.vmat` references from RERL blocks
     let mut geom_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     geom_files.insert(model_path.clone(), vmdl_bytes.clone());
 
@@ -105,27 +104,77 @@ pub fn load_model_from_mod(
         }
     }
 
-    // Attempt A: Geometry-only VPK (no .vmat_c -> skips heatel's Dota ORM packer)
     let exported = match run_heatel_on_virtual_vpk(&geom_files, &model_path) {
         Ok(exp) => exp,
         Err(err_a) => {
-            // Attempt B: Geometry + minimal dummy KV3 .vmat_c stubs (zero textures -> no ORM packing)
             let mut with_stubs = geom_files.clone();
             for vmat in &vmat_refs {
                 with_stubs.insert(ensure_c_suffix(vmat), build_dummy_vmat_c(vmat));
             }
-            run_heatel_on_virtual_vpk(&with_stubs, &model_path)
-                .map_err(|err_b| format!("Failed parsing '{model_path}': geom-only({err_a}) | stub-vmat({err_b})"))?
+            run_heatel_on_virtual_vpk(&with_stubs, &model_path).map_err(|err_b| {
+                format!("Failed parsing '{model_path}': geom-only({err_a}) | stub-vmat({err_b})")
+            })?
         }
     };
+
+    let mut draw_calls: Vec<DrawCallMeta> = Vec::new();
+    for bytes in geom_files.values() {
+        draw_calls.extend(kv3_patcher::extract_draw_calls(bytes));
+    }
 
     build_loaded_model(
         &model_path,
         exported,
         &vmat_refs,
+        &draw_calls,
         &mod_archives,
         base_archive.as_ref(),
     )
+}
+
+/// Collects the `.vmdl_c` and any external `.vmesh_c` files referenced by it so the KV3 patcher
+/// can zero out hidden draw calls into a non-destructive Overlay VPK.
+pub fn collect_patchable_model_resources(
+    mod_vpks: &[PathBuf],
+    deadlock_dir: Option<&Path>,
+    model_path: &str,
+) -> Vec<(String, Vec<u8>)> {
+    let mod_archives: Vec<VpkArchive> = mod_vpks
+        .iter()
+        .filter_map(|p| VpkArchive::open(p).ok())
+        .collect();
+    let base_archive: Option<VpkArchive> = deadlock_dir
+        .map(|d| d.join("game").join("citadel").join("pak01_dir.vpk"))
+        .and_then(|p| VpkArchive::open(p).ok());
+
+    let norm_model = normalize_path(model_path);
+    let Some(vmdl_bytes) = read_merged(&mod_archives, base_archive.as_ref(), &norm_model) else {
+        return Vec::new();
+    };
+
+    let mut out = vec![(norm_model.clone(), vmdl_bytes.clone())];
+    let mut visited = HashSet::new();
+    visited.insert(norm_model);
+    let mut stack = vec![vmdl_bytes];
+
+    while let Some(bytes) = stack.pop() {
+        let Ok(res) = Source2Resource::parse(&bytes) else {
+            continue;
+        };
+        for raw in res.parse_rerl_references(&bytes) {
+            let norm = normalize_path(&raw);
+            if norm.ends_with(".vmesh") || norm.ends_with(".vmesh_c") {
+                let c_path = ensure_c_suffix(&norm);
+                if visited.insert(c_path.clone()) {
+                    if let Some(mb) = read_merged(&mod_archives, base_archive.as_ref(), &c_path) {
+                        stack.push(mb.clone());
+                        out.push((c_path, mb));
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn run_heatel_on_virtual_vpk(
@@ -136,7 +185,8 @@ fn run_heatel_on_virtual_vpk(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp_dir = std::env::temp_dir().join(format!("hellcat_vmdl_{}_{}", std::process::id(), nanos));
+    let tmp_dir =
+        std::env::temp_dir().join(format!("hellcat_vmdl_{}_{}", std::process::id(), nanos));
     fs::create_dir_all(&tmp_dir).map_err(|e| format!("temp dir error: {e}"))?;
 
     let vpk_name = "virtual_dir.vpk";
@@ -257,6 +307,7 @@ fn build_loaded_model(
     model_path: &str,
     exported: ExportedModel,
     vmat_refs: &[String],
+    draw_calls: &[DrawCallMeta],
     mod_archives: &[VpkArchive],
     base_archive: Option<&VpkArchive>,
 ) -> Result<LoadedModel, String> {
@@ -289,6 +340,41 @@ fn build_loaded_model(
         return Err(format!("Model '{model_path}' contained no renderable triangles."));
     }
 
+    // Map real `.vmat` material names from KV3 MDAT/DATA draw calls onto exported submeshes
+    if !draw_calls.is_empty() {
+        let submesh_count = submeshes.len();
+        let mut used = vec![false; draw_calls.len()];
+        for (sm_idx, sm) in submeshes.iter_mut().enumerate() {
+            if sm.material_name.to_ascii_lowercase().contains(".vmat") {
+                continue;
+            }
+            let ic = sm.indices.len();
+            let matched = draw_calls
+                .iter()
+                .enumerate()
+                .position(|(i, dc)| !used[i] && dc.index_count == ic)
+                .or_else(|| {
+                    if draw_calls.len() == submesh_count && !used[sm_idx] {
+                        Some(sm_idx)
+                    } else {
+                        None
+                    }
+                });
+            if let Some(dc_idx) = matched {
+                used[dc_idx] = true;
+                let mat = draw_calls[dc_idx].material.clone();
+                sm.name = mat
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&mat)
+                    .trim_end_matches(".vmat_c")
+                    .trim_end_matches(".vmat")
+                    .to_string();
+                sm.material_name = mat;
+            }
+        }
+    }
+
     // Filter out Deadlock inverted outline/jitter shells when main hero submeshes exist
     let non_outline: Vec<LoadedSubMesh> = submeshes
         .iter()
@@ -317,7 +403,14 @@ fn build_loaded_model(
                         } else {
                             rgba
                         };
-                        textures.insert(vtex_c.clone(), LoadedTexture { width: w, height: h, rgba: display });
+                        textures.insert(
+                            vtex_c.clone(),
+                            LoadedTexture {
+                                width: w,
+                                height: h,
+                                rgba: display,
+                            },
+                        );
                     }
                 }
             }
@@ -377,7 +470,6 @@ fn resolve_diffuse_vtex(
         .trim_end_matches(".vmat_c")
         .trim_end_matches(".vmat");
 
-    // Find the matching `.vmat` path from the model's RERL list
     let matched_vmat = vmat_refs
         .iter()
         .find(|v| *v == &norm_mat || ensure_c_suffix(v) == norm_mat)
@@ -398,7 +490,6 @@ fn resolve_diffuse_vtex(
         format!("{matched_vmat}.vmat_c")
     };
 
-    // Inspect the real `.vmat_c` RERL block and pick its highest-scoring diffuse/color `.vtex_c`
     if let Some(vmat_bytes) = read_merged(mod_archives, base_archive, &vmat_c_path) {
         if let Ok(res) = Source2Resource::parse(&vmat_bytes) {
             let mut candidates: Vec<(i32, String)> = res
@@ -419,12 +510,15 @@ fn resolve_diffuse_vtex(
         }
     }
 
-    // Fallback: match by part token against mod `.vtex_c` files
     let part_token = mat_stem.rsplit('_').next().unwrap_or(mat_stem);
     if part_token.len() >= 3 {
         let mut best: Option<(i32, String)> = None;
         for a in mod_archives {
-            for p in a.entries.keys().filter(|k| k.ends_with(".vtex_c") && k.contains(part_token)) {
+            for p in a
+                .entries
+                .keys()
+                .filter(|k| k.ends_with(".vtex_c") && k.contains(part_token))
+            {
                 let sc = score_diffuse_vtex(p);
                 if sc > 0 && best.as_ref().map(|(b, _)| sc > *b).unwrap_or(true) {
                     best = Some((sc, p.clone()));
@@ -449,9 +543,9 @@ fn score_diffuse_vtex(path: &str) -> i32 {
         score += 80;
     }
     for bad in [
-        "normal", "rough", "metal", "_ao_", "_ao.", "mask", "emissive", "detail",
-        "rim", "spec", "reveal", "tint", "trans", "illum", "warp", "fresnel", "ramp",
-        "selfillum", "opacity", "height", "bent", "curv",
+        "normal", "rough", "metal", "_ao_", "_ao.", "mask", "emissive", "detail", "rim", "spec",
+        "reveal", "tint", "trans", "illum", "warp", "fresnel", "ramp", "selfillum", "opacity",
+        "height", "bent", "curv",
     ] {
         if fname.contains(bad) {
             score -= 120;
