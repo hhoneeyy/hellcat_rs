@@ -7,18 +7,22 @@ use crate::models::{
     all_hero_names, LauncherTheme, LibraryState, ModCategory, ModEntry, ModKind, ModPreset,
     VpkSummary,
 };
+use crate::source2::gl_viewport::{draw_gl_viewport, CameraState, GlModelRenderer};
+use crate::source2::model_loader::{self, LoadedModel};
 use crate::source2::resource::Source2Resource;
-use crate::source2::viewer3d::{draw_viewport_3d, Viewport3DState};
 use crate::source2::vtex::{
-    apply_color_adjust, decode_vtex, encode_vtex_rgba8888, parse_hex_rgb, ColorAdjustParams,
-    DecodedTexture,
+    apply_color_adjust, decode_vtex, encode_transparent_4x4_vtex, encode_vtex_rgba8888,
+    make_opaque_preview, parse_hex_rgb, ColorAdjustParams, DecodedTexture,
 };
 use crate::vpk::{self, VpkArchive};
-use eframe::egui::{self, Color32, ColorImage, CornerRadius, Margin, RichText, Stroke, TextureHandle, Vec2};
+use eframe::egui::{
+    self, Color32, ColorImage, CornerRadius, Margin, Rect, RichText, Stroke, TextureHandle, Vec2,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,12 +45,20 @@ enum LockerFilter {
     Other,
 }
 
+#[derive(Debug, Clone)]
+struct SubMeshUiInfo {
+    name: String,
+    vtex_path: Option<String>,
+    triangles: usize,
+}
+
 enum BgMessage {
     SubfeedLoaded(Result<Vec<GbModSummary>, String>),
     ProfileLoaded(Result<GbModDetail, String>),
     ThumbLoaded { url: String, rgba: Vec<u8>, w: usize, h: usize },
     ModInstalled(Result<ModEntry, String>),
     UpdatesChecked(Vec<(String, u64)>),
+    ModelLoaded { mod_id: String, result: Result<LoadedModel, String> },
     Status(String),
 }
 
@@ -62,12 +74,12 @@ pub struct HellcatApp {
     status_is_error: bool,
     busy_count: usize,
 
-    // Locker state
+    // Locker
     locker_filter: LockerFilter,
     locker_search: String,
     new_preset_name: String,
 
-    // GameBanana Browser state
+    // GameBanana Browser
     gb_section: String,
     gb_sort: String,
     gb_search: String,
@@ -78,20 +90,29 @@ pub struct HellcatApp {
     gb_thumbs: HashMap<String, TextureHandle>,
     gb_thumbs_requested: HashSet<String>,
 
-    // Preview & Customize state
+    // Preview & Customize (real Source 2 OpenGL renderer + VTEX colorizer)
+    gl_renderer: Option<Arc<Mutex<GlModelRenderer>>>,
+    camera: CameraState,
     custom_mod_id: Option<String>,
+    custom_selected_model: Option<String>,
+    custom_model_loading: bool,
+    custom_model_error: Option<String>,
+    custom_model_label: String,
+    custom_total_tris: usize,
+    custom_submeshes: Vec<SubMeshUiInfo>,
+    custom_hidden_submeshes: HashSet<usize>,
+    custom_rerl_refs: Vec<String>,
+
     custom_selected_tex_path: Option<String>,
     custom_decoded_tex: Option<DecodedTexture>,
+    custom_preview_src: Option<(u32, u32, Vec<u8>)>,
+    custom_show_alpha: bool,
     custom_tex_error: Option<String>,
     custom_preview_handle: Option<TextureHandle>,
     custom_color_params: ColorAdjustParams,
     custom_params_dirty: bool,
     custom_staged_overrides: BTreeMap<String, Vec<u8>>,
-    custom_rerl_refs: Vec<String>,
-    viewport_3d: Viewport3DState,
-    preview_hidden_parts: HashSet<String>,
 
-    // Background channel
     tx: Sender<BgMessage>,
     rx: Receiver<BgMessage>,
 }
@@ -118,11 +139,20 @@ impl HellcatApp {
 
         apply_theme(&cc.egui_ctx, state.settings.theme);
 
+        let gl_renderer = cc
+            .gl
+            .as_ref()
+            .and_then(|gl| GlModelRenderer::new(gl).ok())
+            .map(|r| Arc::new(Mutex::new(r)));
+
         let (tx, rx) = mpsc::channel();
         let initial_banner = match &state.settings.deadlock_dir {
             Some(p) => format!("Deadlock detected at {}", p.display()),
             None => "Deadlock directory not auto-detected — configure it in Settings.".to_string(),
         };
+
+        let mut camera = CameraState::default();
+        camera.hideout_lighting = state.settings.hideout_backdrop;
 
         let mut app = Self {
             data_dir,
@@ -138,7 +168,7 @@ impl HellcatApp {
             locker_search: String::new(),
             new_preset_name: String::new(),
             gb_section: "Mod".to_string(),
-            gb_sort: "Generic_Newest".to_string(),
+            gb_sort: "new".to_string(),
             gb_search: String::new(),
             gb_page: 1,
             gb_results: Vec::new(),
@@ -146,22 +176,29 @@ impl HellcatApp {
             gb_selected_files: HashSet::new(),
             gb_thumbs: HashMap::new(),
             gb_thumbs_requested: HashSet::new(),
+            gl_renderer,
+            camera,
             custom_mod_id: None,
+            custom_selected_model: None,
+            custom_model_loading: false,
+            custom_model_error: None,
+            custom_model_label: String::new(),
+            custom_total_tris: 0,
+            custom_submeshes: Vec::new(),
+            custom_hidden_submeshes: HashSet::new(),
+            custom_rerl_refs: Vec::new(),
             custom_selected_tex_path: None,
             custom_decoded_tex: None,
+            custom_preview_src: None,
+            custom_show_alpha: false,
             custom_tex_error: None,
             custom_preview_handle: None,
             custom_color_params: ColorAdjustParams::default(),
             custom_params_dirty: false,
             custom_staged_overrides: BTreeMap::new(),
-            custom_rerl_refs: Vec::new(),
-            viewport_3d: Viewport3DState::default(),
-            preview_hidden_parts: HashSet::new(),
             tx,
             rx,
         };
-
-        app.viewport_3d.hideout_bg = app.state.settings.hideout_backdrop;
 
         if let Some(req) = pending_one_click {
             app.handle_one_click(req);
@@ -265,9 +302,10 @@ impl HellcatApp {
                     match res {
                         Ok(entry) => {
                             let name = entry.name.clone();
-                            // Replace if same GameBanana ID already installed (in-place update)
                             if let Some(gb_id) = entry.gb_id {
-                                if let Some(existing) = self.state.mods.iter_mut().find(|m| m.gb_id == Some(gb_id)) {
+                                if let Some(existing) =
+                                    self.state.mods.iter_mut().find(|m| m.gb_id == Some(gb_id))
+                                {
                                     let was_enabled = existing.enabled;
                                     let had_overlay = existing.has_overlay;
                                     *existing = entry;
@@ -308,9 +346,54 @@ impl HellcatApp {
                         false,
                     );
                 }
-                BgMessage::Status(s) => {
-                    self.set_status(s, false);
+                BgMessage::ModelLoaded { mod_id, result } => {
+                    self.busy_count = self.busy_count.saturating_sub(1);
+                    if self.custom_mod_id.as_deref() != Some(mod_id.as_str()) {
+                        continue;
+                    }
+                    self.custom_model_loading = false;
+                    match result {
+                        Ok(model) => {
+                            self.custom_model_error = None;
+                            self.custom_model_label = model.model_path.clone();
+                            self.custom_total_tris = model.total_triangles;
+                            self.custom_submeshes = model
+                                .submeshes
+                                .iter()
+                                .map(|s| SubMeshUiInfo {
+                                    name: s.name.clone(),
+                                    vtex_path: s.vtex_path.clone(),
+                                    triangles: s.indices.len() / 3,
+                                })
+                                .collect();
+                            self.custom_hidden_submeshes.clear();
+                            self.camera.zoom = 1.0;
+                            self.camera.pan_y = 0.0;
+
+                            if let Some(ref gl_r) = self.gl_renderer {
+                                if let Ok(mut guard) = gl_r.lock() {
+                                    guard.set_model(model);
+                                }
+                            }
+                            self.set_status(
+                                format!(
+                                    "Loaded 3D model '{}' ({} part(s), {} triangles).",
+                                    self.custom_model_label,
+                                    self.custom_submeshes.len(),
+                                    self.custom_total_tris
+                                ),
+                                false,
+                            );
+                            ctx.request_repaint();
+                        }
+                        Err(e) => {
+                            self.custom_model_error = Some(e.clone());
+                            self.custom_submeshes.clear();
+                            self.set_status(e, true);
+                        }
+                    }
                 }
+                BgMessage::Status(s) => self.set_status(s, false),
             }
         }
     }
@@ -505,10 +588,7 @@ impl HellcatApp {
             return false;
         };
         if !deadlock::is_valid_deadlock_dir(&deadlock_dir) {
-            self.set_status(
-                "Configured Deadlock folder is missing game/citadel/gameinfo.gi.",
-                true,
-            );
+            self.set_status("Configured Deadlock folder is missing game/citadel/gameinfo.gi.", true);
             return false;
         }
 
@@ -559,36 +639,74 @@ impl HellcatApp {
         self.custom_mod_id = Some(mod_id.clone());
         self.custom_selected_tex_path = None;
         self.custom_decoded_tex = None;
+        self.custom_preview_src = None;
         self.custom_tex_error = None;
         self.custom_preview_handle = None;
         self.custom_staged_overrides.clear();
         self.custom_color_params = ColorAdjustParams::default();
         self.custom_rerl_refs.clear();
-        self.preview_hidden_parts.clear();
+        self.custom_submeshes.clear();
+        self.custom_hidden_submeshes.clear();
+        self.custom_model_error = None;
+
+        if let Some(ref gl_r) = self.gl_renderer {
+            if let Ok(mut guard) = gl_r.lock() {
+                guard.clear_model();
+            }
+        }
 
         if let Some(m) = self.state.mods.iter().find(|m| m.id == mod_id).cloned() {
-            // Inspect first .vmdl_c RERL dependencies if available
-            if let Some(first_mdl) = m.summary.model_files.first() {
-                if let Some(bytes) = read_entry_from_mod(&m, first_mdl) {
+            // Prefer the main hero `.vmdl_c` (shortest path not containing weapon/prop/fx)
+            let chosen_mdl = pick_primary_model(&m.summary.model_files);
+            self.custom_selected_model = chosen_mdl.clone();
+
+            if let Some(ref mdl) = chosen_mdl {
+                if let Some(bytes) = read_entry_from_mod(&m, mdl) {
                     if let Ok(res) = Source2Resource::parse(&bytes) {
                         self.custom_rerl_refs = res.parse_rerl_references(&bytes);
                     }
                 }
             }
-            // Auto-load first color/albedo .vtex_c
-            let preferred = m
+
+            self.spawn_model_load(&m, chosen_mdl);
+
+            let preferred_tex = m
                 .summary
                 .texture_files
                 .iter()
-                .find(|p| p.contains("color") || p.contains("albedo") || p.contains("diffuse"))
+                .find(|p| p.contains("diffuse") || p.contains("color") || p.contains("albedo"))
                 .or_else(|| m.summary.texture_files.first())
                 .cloned();
 
-            if let Some(tex_path) = preferred {
+            if let Some(tex_path) = preferred_tex {
                 self.load_texture_for_customizer(&m, &tex_path, ctx);
             }
         }
+
         self.active_tab = ActiveTab::Customize;
+    }
+
+    fn spawn_model_load(&mut self, mod_entry: &ModEntry, requested_model: Option<String>) {
+        self.custom_model_loading = true;
+        self.custom_model_error = None;
+        self.busy_count += 1;
+
+        let tx = self.tx.clone();
+        let mod_id = mod_entry.id.clone();
+        let vpks = mod_entry.files.clone();
+        let tex_hints = mod_entry.summary.texture_files.clone();
+        let dl_dir = self.state.settings.deadlock_dir.clone();
+
+        self.set_status("Loading Source 2 3D model...", false);
+        std::thread::spawn(move || {
+            let result = model_loader::load_model_from_mod(
+                &vpks,
+                requested_model.as_deref(),
+                &tex_hints,
+                dl_dir.as_deref(),
+            );
+            let _ = tx.send(BgMessage::ModelLoaded { mod_id, result });
+        });
     }
 
     fn load_texture_for_customizer(
@@ -610,17 +728,20 @@ impl HellcatApp {
         match raw {
             Some(bytes) => match decode_vtex(&bytes) {
                 Ok(decoded) => {
+                    self.custom_preview_src = Some(decoded.downscale_for_preview(512));
                     self.custom_decoded_tex = Some(decoded);
                     self.refresh_custom_preview_texture(ctx);
                 }
                 Err(e) => {
                     self.custom_decoded_tex = None;
+                    self.custom_preview_src = None;
                     self.custom_preview_handle = None;
                     self.custom_tex_error = Some(e);
                 }
             },
             None => {
                 self.custom_decoded_tex = None;
+                self.custom_preview_src = None;
                 self.custom_preview_handle = None;
                 self.custom_tex_error = Some("Could not read texture bytes from VPK.".to_string());
             }
@@ -628,17 +749,27 @@ impl HellcatApp {
     }
 
     fn refresh_custom_preview_texture(&mut self, ctx: &egui::Context) {
-        let Some(ref decoded) = self.custom_decoded_tex else {
+        let Some((w, h, ref src_rgba)) = self.custom_preview_src else {
             return;
         };
-        let adjusted = apply_color_adjust(&decoded.rgba, &self.custom_color_params);
-        let img = ColorImage::from_rgba_unmultiplied(
-            [decoded.width as usize, decoded.height as usize],
-            &adjusted,
-        );
+        let adjusted = apply_color_adjust(src_rgba, &self.custom_color_params);
+        let display_rgba = if self.custom_show_alpha {
+            adjusted.clone()
+        } else {
+            make_opaque_preview(&adjusted)
+        };
+
+        let img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &display_rgba);
         self.custom_preview_handle =
             Some(ctx.load_texture("custom_vtex_preview", img, Default::default()));
         self.custom_params_dirty = false;
+
+        // Live-update the OpenGL 3D model texture as sliders move!
+        if let (Some(tex_path), Some(ref gl_r)) = (&self.custom_selected_tex_path, &self.gl_renderer) {
+            if let Ok(mut guard) = gl_r.lock() {
+                guard.queue_texture_override(tex_path.clone(), w, h, make_opaque_preview(&adjusted));
+            }
+        }
     }
 
     fn stage_current_texture_override(&mut self) {
@@ -648,11 +779,18 @@ impl HellcatApp {
         let Some(ref decoded) = self.custom_decoded_tex else {
             return;
         };
+        // Full-resolution encode preserving original alpha channel
         let adjusted = apply_color_adjust(&decoded.rgba, &self.custom_color_params);
         match encode_vtex_rgba8888(decoded.width as u16, decoded.height as u16, &adjusted) {
             Ok(encoded) => {
                 self.custom_staged_overrides.insert(tex_path.clone(), encoded);
-                self.set_status(format!("Staged recolored texture: {tex_path}"), false);
+                self.set_status(
+                    format!(
+                        "Staged full-res {}×{} texture override: {tex_path}",
+                        decoded.width, decoded.height
+                    ),
+                    false,
+                );
             }
             Err(e) => self.set_status(e, true),
         }
@@ -679,7 +817,7 @@ impl HellcatApp {
                 self.save_state();
                 self.set_status(
                     format!(
-                        "Saved non-destructive overlay VPK ({} texture(s)). Deploy to apply in-game!",
+                        "Saved non-destructive Overlay VPK ({} texture(s)). Click 'Deploy Mods' to apply in-game!",
                         self.custom_staged_overrides.len()
                     ),
                     false,
@@ -697,7 +835,7 @@ impl HellcatApp {
         }
         self.custom_staged_overrides.clear();
         self.save_state();
-        self.set_status("Removed overlay VPK; original mod untouched.", false);
+        self.set_status("Removed Overlay VPK; original mod untouched.", false);
     }
 }
 
@@ -708,7 +846,6 @@ impl eframe::App for HellcatApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }
 
-        // Top Navigation & Launch Bar
         egui::TopBottomPanel::top("top_bar")
             .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(Margin::symmetric(14, 10)))
             .show(ctx, |ui| {
@@ -769,7 +906,6 @@ impl eframe::App for HellcatApp {
                 });
             });
 
-        // Bottom Status Bar
         egui::TopBottomPanel::bottom("status_bar")
             .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(Margin::symmetric(14, 6)))
             .show(ctx, |ui| {
@@ -786,7 +922,6 @@ impl eframe::App for HellcatApp {
                 });
             });
 
-        // Main Workspace
         egui::CentralPanel::default().show(ctx, |ui| match self.active_tab {
             ActiveTab::Locker => self.ui_locker(ui, ctx),
             ActiveTab::Browse => self.ui_browse(ui),
@@ -800,44 +935,50 @@ impl eframe::App for HellcatApp {
 
 impl HellcatApp {
     fn ui_locker(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        // Left Hero / Category Filter Rail
         egui::SidePanel::left("locker_rail")
             .exact_width(210.0)
             .show_inside(ui, |ui| {
                 ui.heading("Categories");
                 ui.add_space(4.0);
-                if ui.selectable_label(self.locker_filter == LockerFilter::All, "All Mods").clicked() {
-                    self.locker_filter = LockerFilter::All;
-                }
-                if ui.selectable_label(self.locker_filter == LockerFilter::Sounds, "Sounds").clicked() {
-                    self.locker_filter = LockerFilter::Sounds;
-                }
-                if ui.selectable_label(self.locker_filter == LockerFilter::Interface, "Interface / HUD").clicked() {
-                    self.locker_filter = LockerFilter::Interface;
-                }
-                if ui.selectable_label(self.locker_filter == LockerFilter::Configs, "Loose Configs").clicked() {
-                    self.locker_filter = LockerFilter::Configs;
-                }
-                if ui.selectable_label(self.locker_filter == LockerFilter::Other, "Other").clicked() {
-                    self.locker_filter = LockerFilter::Other;
+                for (f, lbl) in [
+                    (LockerFilter::All, "All Mods"),
+                    (LockerFilter::Sounds, "Sounds"),
+                    (LockerFilter::Interface, "Interface / HUD"),
+                    (LockerFilter::Configs, "Loose Configs"),
+                    (LockerFilter::Other, "Other"),
+                ] {
+                    if ui.selectable_label(self.locker_filter == f, lbl).clicked() {
+                        self.locker_filter = f;
+                    }
                 }
 
                 ui.separator();
                 ui.heading("Heroes");
                 egui::ScrollArea::vertical().id_salt("hero_rail_scroll").show(ui, |ui| {
-                    for hero in all_hero_names() {
+                    let mut heroes: Vec<String> =
+                        all_hero_names().into_iter().map(|s| s.to_string()).collect();
+                    for m in &self.state.mods {
+                        if let ModCategory::HeroSkin(h) = &m.category {
+                            if !heroes.contains(h) {
+                                heroes.push(h.clone());
+                            }
+                        }
+                    }
+                    heroes.sort();
+
+                    for hero in heroes {
                         let count = self
                             .state
                             .mods
                             .iter()
-                            .filter(|m| matches!(&m.category, ModCategory::HeroSkin(h) if h == hero))
+                            .filter(|m| matches!(&m.category, ModCategory::HeroSkin(h) if h == &hero))
                             .count();
                         let label = if count > 0 {
                             format!("{hero} ({count})")
                         } else {
-                            hero.to_string()
+                            hero.clone()
                         };
-                        let filter = LockerFilter::Hero(hero.to_string());
+                        let filter = LockerFilter::Hero(hero);
                         if ui.selectable_label(self.locker_filter == filter, label).clicked() {
                             self.locker_filter = filter;
                         }
@@ -845,7 +986,6 @@ impl HellcatApp {
                 });
             });
 
-        // Main Mod List & Presets Toolbar
         egui::CentralPanel::default().show_inside(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if ui.button("+ Import Local Mod (.vpk/.zip/.7z/.cfg)").clicked() {
@@ -860,8 +1000,6 @@ impl HellcatApp {
             });
 
             ui.add_space(6.0);
-
-            // Presets Bar
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Presets:").strong());
                 let mut preset_to_apply: Option<ModPreset> = None;
@@ -870,16 +1008,16 @@ impl HellcatApp {
                     if ui.button(&preset.name).clicked() {
                         preset_to_apply = Some(preset.clone());
                     }
-                    if ui.small_button("×").on_hover_text("Delete preset").clicked() {
+                    if ui.small_button("×").clicked() {
                         preset_to_delete = Some(i);
                     }
                 }
                 if let Some(p) = preset_to_apply {
-                    let enabled_set: HashSet<&str> = p.enabled_mod_ids.iter().map(|s| s.as_str()).collect();
+                    let enabled_set: HashSet<&str> =
+                        p.enabled_mod_ids.iter().map(|s| s.as_str()).collect();
                     for m in &mut self.state.mods {
                         m.enabled = enabled_set.contains(m.id.as_str());
                     }
-                    // Restore saved load order
                     let order_map: HashMap<&str, usize> = p
                         .load_order_ids
                         .iter()
@@ -933,7 +1071,6 @@ impl HellcatApp {
                 return;
             }
 
-            // Collect deferred actions so we never conflict with the borrow of `self.state.mods`
             enum RowAction {
                 Toggle(usize),
                 MoveUp(usize),
@@ -996,22 +1133,19 @@ impl HellcatApp {
                                         }
                                         if !m.summary.risky_vdata_files.is_empty() {
                                             ui.label(
-                                                RichText::new("⚠ Contains global .vdata_c (may break after patches)")
+                                                RichText::new("⚠ Global .vdata_c (may break after patches)")
                                                     .small()
                                                     .color(Color32::from_rgb(245, 185, 70)),
                                             );
                                         }
-                                        if m.gb_update_available.is_some() {
-                                            if ui
-                                                .small_button("⬆ Update Available")
-                                                .clicked()
-                                            {
-                                                if let Some(gb_id) = m.gb_id {
-                                                    action = Some(RowAction::UpdateGb(
-                                                        m.gb_model.clone().unwrap_or_else(|| "Mod".to_string()),
-                                                        gb_id,
-                                                    ));
-                                                }
+                                        if m.gb_update_available.is_some()
+                                            && ui.small_button("⬆ Update Available").clicked()
+                                        {
+                                            if let Some(gb_id) = m.gb_id {
+                                                action = Some(RowAction::UpdateGb(
+                                                    m.gb_model.clone().unwrap_or_else(|| "Mod".to_string()),
+                                                    gb_id,
+                                                ));
                                             }
                                         }
                                     });
@@ -1035,12 +1169,12 @@ impl HellcatApp {
                                         action = Some(RowAction::Delete(idx));
                                     }
                                     if m.kind == ModKind::Vpk {
-                                        let can_edit = m.allow_customize;
-                                        let resp = ui.add_enabled(can_edit, egui::Button::new("Customize"));
+                                        let resp =
+                                            ui.add_enabled(m.allow_customize, egui::Button::new("Customize"));
                                         if resp.clicked() {
                                             action = Some(RowAction::Customize(m.id.clone()));
                                         }
-                                        if !can_edit {
+                                        if !m.allow_customize {
                                             resp.on_disabled_hover_text(
                                                 "Disabled per GameBanana author license terms.",
                                             );
@@ -1082,7 +1216,9 @@ impl HellcatApp {
                     RowAction::Delete(i) => {
                         let removed = self.state.mods.remove(i);
                         let _ = fs::remove_dir_all(self.mods_dir.join(&removed.id));
-                        let _ = fs::remove_file(self.overlays_dir.join(format!("{}_overlay.vpk", removed.id)));
+                        let _ = fs::remove_file(
+                            self.overlays_dir.join(format!("{}_overlay.vpk", removed.id)),
+                        );
                         self.save_state();
                         self.set_status(format!("Deleted '{}' from Locker.", removed.name), false);
                     }
@@ -1125,18 +1261,15 @@ impl HellcatApp {
 
             egui::ComboBox::from_id_salt("gb_sort_combo")
                 .selected_text(match self.gb_sort.as_str() {
-                    "Generic_Newest" => "Newest",
-                    "Generic_LatestUpdated" => "Recently Updated",
-                    "Generic_MostLiked" => "Most Liked",
-                    "Generic_MostViewed" => "Most Viewed",
-                    _ => "Default",
+                    "new" => "Newest",
+                    "updated" => "Recently Updated",
+                    _ => "Popular / Default",
                 })
                 .show_ui(ui, |ui| {
                     for (val, lbl) in [
-                        ("Generic_Newest", "Newest"),
-                        ("Generic_LatestUpdated", "Recently Updated"),
-                        ("Generic_MostLiked", "Most Liked"),
-                        ("Generic_MostViewed", "Most Viewed"),
+                        ("new", "Newest"),
+                        ("updated", "Recently Updated"),
+                        ("default", "Popular / Default"),
                     ] {
                         if ui.selectable_value(&mut self.gb_sort, val.to_string(), lbl).changed() {
                             self.gb_page = 1;
@@ -1164,7 +1297,6 @@ impl HellcatApp {
 
         ui.separator();
 
-        // Right detail drawer when a mod is clicked
         if let Some(detail) = self.gb_selected_detail.clone() {
             egui::SidePanel::right("gb_detail_drawer")
                 .exact_width(380.0)
@@ -1179,14 +1311,6 @@ impl HellcatApp {
                             });
                         });
                         ui.label(RichText::new(format!("Author: {}", detail.submitter.name)).weak());
-                        if !detail.allows_customize() {
-                            ui.label(
-                                RichText::new("Author license restricts texture customization.")
-                                    .small()
-                                    .color(Color32::from_rgb(240, 185, 80)),
-                            );
-                        }
-
                         if !detail.profile_url.is_empty() && ui.link("Open on GameBanana ↗").clicked() {
                             let _ = open::that(&detail.profile_url);
                         }
@@ -1205,12 +1329,14 @@ impl HellcatApp {
                         }
 
                         ui.separator();
-                        ui.label(RichText::new("Files (select one or more to install):").strong());
+                        ui.label(RichText::new("Files (select one or more):").strong());
                         for f in &detail.files {
                             let mut checked = self.gb_selected_files.contains(&f.id);
                             let size_mb = f.filesize as f64 / (1024.0 * 1024.0);
-                            let lbl = format!("{} ({:.2} MB)", f.filename, size_mb);
-                            if ui.checkbox(&mut checked, lbl).changed() {
+                            if ui
+                                .checkbox(&mut checked, format!("{} ({:.2} MB)", f.filename, size_mb))
+                                .changed()
+                            {
                                 if checked {
                                     self.gb_selected_files.insert(f.id);
                                 } else {
@@ -1225,8 +1351,12 @@ impl HellcatApp {
                         ui.add_space(8.0);
                         if ui
                             .add(
-                                egui::Button::new(RichText::new("⬇ Download & Install Selected").strong().color(Color32::WHITE))
-                                    .fill(theme_accent(self.state.settings.theme)),
+                                egui::Button::new(
+                                    RichText::new("⬇ Download & Install Selected")
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(theme_accent(self.state.settings.theme)),
                             )
                             .clicked()
                         {
@@ -1246,7 +1376,6 @@ impl HellcatApp {
                 });
         }
 
-        // Main Card Grid
         let mut clicked_mod: Option<(String, u64)> = None;
         let mut thumbs_to_fetch: Vec<String> = Vec::new();
 
@@ -1267,12 +1396,21 @@ impl HellcatApp {
 
                                 if let Some(thumb_url) = item.thumbnail() {
                                     if let Some(tex) = self.gb_thumbs.get(&thumb_url) {
-                                        let sized = egui::load::SizedTexture::new(tex.id(), Vec2::new(214.0, 120.0));
-                                        ui.image(sized);
+                                        ui.image(egui::load::SizedTexture::new(
+                                            tex.id(),
+                                            Vec2::new(214.0, 120.0),
+                                        ));
                                     } else {
                                         thumbs_to_fetch.push(thumb_url);
-                                        let (r, _) = ui.allocate_exact_size(Vec2::new(214.0, 120.0), egui::Sense::hover());
-                                        ui.painter().rect_filled(r, CornerRadius::same(4), Color32::from_rgb(42, 42, 48));
+                                        let (r, _) = ui.allocate_exact_size(
+                                            Vec2::new(214.0, 120.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            r,
+                                            CornerRadius::same(4),
+                                            Color32::from_rgb(42, 42, 48),
+                                        );
                                     }
                                 }
 
@@ -1323,7 +1461,6 @@ impl HellcatApp {
     }
 
     fn ui_customize(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        // Mod Picker Toolbar
         let current_mod = self
             .custom_mod_id
             .as_ref()
@@ -1331,6 +1468,8 @@ impl HellcatApp {
             .cloned();
 
         let mut mod_to_open: Option<String> = None;
+        let mut model_to_load: Option<String> = None;
+
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Active Mod:").strong());
             egui::ComboBox::from_id_salt("customize_mod_picker")
@@ -1341,32 +1480,68 @@ impl HellcatApp {
                         .unwrap_or("Choose a VPK mod..."),
                 )
                 .show_ui(ui, |ui| {
-                    for m in self.state.mods.iter().filter(|m| m.kind == ModKind::Vpk && m.allow_customize) {
-                        if ui.selectable_label(self.custom_mod_id.as_deref() == Some(&m.id), &m.name).clicked() {
+                    for m in self
+                        .state
+                        .mods
+                        .iter()
+                        .filter(|m| m.kind == ModKind::Vpk && m.allow_customize)
+                    {
+                        if ui
+                            .selectable_label(self.custom_mod_id.as_deref() == Some(&m.id), &m.name)
+                            .clicked()
+                        {
                             mod_to_open = Some(m.id.clone());
                         }
                     }
                 });
 
             if let Some(ref m) = current_mod {
+                if !m.summary.model_files.is_empty() {
+                    ui.label("Model:");
+                    let sel_short = self
+                        .custom_selected_model
+                        .as_deref()
+                        .and_then(|p| p.rsplit('/').next())
+                        .unwrap_or("Select .vmdl_c");
+                    egui::ComboBox::from_id_salt("customize_model_picker")
+                        .selected_text(sel_short)
+                        .show_ui(ui, |ui| {
+                            for mdl in &m.summary.model_files {
+                                let short = mdl.rsplit('/').next().unwrap_or(mdl);
+                                if ui
+                                    .selectable_label(
+                                        self.custom_selected_model.as_deref() == Some(mdl.as_str()),
+                                        short,
+                                    )
+                                    .on_hover_text(mdl)
+                                    .clicked()
+                                {
+                                    model_to_load = Some(mdl.clone());
+                                }
+                            }
+                        });
+                }
+
                 ui.separator();
-                if ui.button("Stage Current Texture").clicked() {
+                if ui.button("Stage Texture").clicked() {
                     self.stage_current_texture_override();
                 }
                 if ui
                     .add(
-                        egui::Button::new(RichText::new("💾 Save Overlay VPK").strong().color(Color32::WHITE))
-                            .fill(theme_accent(self.state.settings.theme)),
+                        egui::Button::new(
+                            RichText::new("💾 Save Overlay VPK").strong().color(Color32::WHITE),
+                        )
+                        .fill(theme_accent(self.state.settings.theme)),
                     )
                     .clicked()
                 {
                     self.save_overlay_vpk();
                 }
-                if m.has_overlay && ui.button("Reset / Delete Overlay").clicked() {
+                if m.has_overlay && ui.button("Delete Overlay").clicked() {
                     self.delete_overlay_vpk(&m.id);
                 }
                 ui.label(
-                    RichText::new(format!("{} staged texture(s)", self.custom_staged_overrides.len()))
+                    RichText::new(format!("{} staged", self.custom_staged_overrides.len()))
                         .small()
                         .weak(),
                 );
@@ -1377,6 +1552,15 @@ impl HellcatApp {
             self.open_mod_in_customizer(id, ctx);
             return;
         }
+        if let (Some(mdl), Some(ref m)) = (model_to_load, &current_mod) {
+            self.custom_selected_model = Some(mdl.clone());
+            if let Some(bytes) = read_entry_from_mod(m, &mdl) {
+                if let Ok(res) = Source2Resource::parse(&bytes) {
+                    self.custom_rerl_refs = res.parse_rerl_references(&bytes);
+                }
+            }
+            self.spawn_model_load(m, Some(mdl));
+        }
 
         ui.separator();
 
@@ -1384,23 +1568,26 @@ impl HellcatApp {
             ui.vertical_centered(|ui| {
                 ui.add_space(60.0);
                 ui.heading("Select a VPK Mod to Preview & Customize");
-                ui.label("Recolor real Source 2 .vtex_c textures into a non-destructive Overlay VPK, inspect .vmdl_c dependencies, and preview parts in 3D.");
+                ui.label("Loads real Source 2 .vmdl_c 3D meshes + .vtex_c textures with live recoloring and non-destructive Overlay VPK export.");
             });
             return;
         };
 
-        // Left: Textures & Parts list
+        // Left panel: Textures + Real Model Parts + Camera toggles + RERL
+        let mut tex_to_load: Option<String> = None;
+        let mut part_to_hide_ingame: Option<(usize, String)> = None;
+
         egui::SidePanel::left("custom_assets_panel")
-            .exact_width(280.0)
+            .exact_width(290.0)
             .show_inside(ui, |ui| {
                 ui.heading(format!("Textures ({})", mod_entry.summary.texture_files.len()));
-                let mut tex_to_load: Option<String> = None;
                 egui::ScrollArea::vertical()
                     .id_salt("vtex_list_scroll")
-                    .max_height(240.0)
+                    .max_height(210.0)
                     .show(ui, |ui| {
                         for tex in &mod_entry.summary.texture_files {
-                            let is_sel = self.custom_selected_tex_path.as_deref() == Some(tex.as_str());
+                            let is_sel =
+                                self.custom_selected_tex_path.as_deref() == Some(tex.as_str());
                             let is_staged = self.custom_staged_overrides.contains_key(tex);
                             let short = tex.rsplit('/').next().unwrap_or(tex);
                             let label = if is_staged {
@@ -1413,26 +1600,68 @@ impl HellcatApp {
                             }
                         }
                     });
-                if let Some(t) = tex_to_load {
-                    self.load_texture_for_customizer(&mod_entry, &t, ctx);
-                }
 
                 ui.separator();
-                ui.heading("3D Preview Parts & Cloth");
-                for part in ["Head", "Torso", "Shoulders", "Arms", "Weapon", "Legs", "Cloth / Cape"] {
-                    let mut visible = !self.preview_hidden_parts.contains(part);
-                    if ui.checkbox(&mut visible, part).changed() {
-                        if visible {
-                            self.preview_hidden_parts.remove(part);
+                ui.heading(format!("Model Parts ({})", self.custom_submeshes.len()));
+                egui::ScrollArea::vertical()
+                    .id_salt("submeshes_scroll")
+                    .max_height(200.0)
+                    .show(ui, |ui| {
+                        if self.custom_model_loading {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Parsing Source 2 mesh...");
+                            });
+                        } else if self.custom_submeshes.is_empty() {
+                            ui.label(RichText::new("No 3D submeshes loaded.").weak().small());
                         } else {
-                            self.preview_hidden_parts.insert(part.to_string());
+                            for (i, sm) in self.custom_submeshes.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    let mut visible = !self.custom_hidden_submeshes.contains(&i);
+                                    if ui.checkbox(&mut visible, "").changed() {
+                                        if visible {
+                                            self.custom_hidden_submeshes.remove(&i);
+                                        } else {
+                                            self.custom_hidden_submeshes.insert(i);
+                                        }
+                                    }
+                                    if ui
+                                        .selectable_label(false, format!("{} ({}t)", sm.name, sm.triangles))
+                                        .on_hover_text("Click to select this part's texture")
+                                        .clicked()
+                                    {
+                                        if let Some(ref vp) = sm.vtex_path {
+                                            if mod_entry.summary.texture_files.contains(vp) {
+                                                tex_to_load = Some(vp.clone());
+                                            }
+                                        }
+                                    }
+                                    if let Some(ref vp) = sm.vtex_path {
+                                        if ui
+                                            .small_button("Hide")
+                                            .on_hover_text("Stage transparent override to hide this part in-game")
+                                            .clicked()
+                                        {
+                                            part_to_hide_ingame = Some((i, vp.clone()));
+                                        }
+                                    }
+                                });
+                            }
                         }
-                    }
+                    });
+
+                ui.separator();
+                ui.heading("Viewport Controls");
+                ui.checkbox(&mut self.camera.wireframe, "Wireframe");
+                ui.checkbox(&mut self.camera.hideout_lighting, "Hideout Warm Lighting");
+                ui.checkbox(&mut self.camera.auto_rotate, "Turntable Auto-Rotate");
+                ui.checkbox(&mut self.camera.flip_v, "Flip Texture V");
+                if ui.button("Reset Camera").clicked() {
+                    self.camera.yaw = 0.35;
+                    self.camera.pitch = 0.14;
+                    self.camera.zoom = 1.0;
+                    self.camera.pan_y = 0.0;
                 }
-                ui.checkbox(&mut self.viewport_3d.cloth_physics, "Live Cloth Simulation");
-                ui.checkbox(&mut self.viewport_3d.wireframe, "Wireframe Overlay");
-                ui.checkbox(&mut self.viewport_3d.hideout_bg, "Hideout Lighting Backdrop");
-                ui.checkbox(&mut self.viewport_3d.auto_rotate, "Turntable Auto-Rotate");
 
                 ui.separator();
                 ui.heading(format!("Model RERL Refs ({})", self.custom_rerl_refs.len()));
@@ -1443,9 +1672,22 @@ impl HellcatApp {
                 });
             });
 
-        // Right: Texture Colorizer Controls & Live Decoded Texture
+        if let Some(t) = tex_to_load {
+            self.load_texture_for_customizer(&mod_entry, &t, ctx);
+        }
+        if let Some((idx, vtex_path)) = part_to_hide_ingame {
+            self.custom_hidden_submeshes.insert(idx);
+            self.custom_staged_overrides
+                .insert(vtex_path.clone(), encode_transparent_4x4_vtex());
+            self.set_status(
+                format!("Hidden part & staged transparent override for '{vtex_path}'."),
+                false,
+            );
+        }
+
+        // Right panel: VTEX Colorizer + Checkerboard Texture Preview
         egui::SidePanel::right("custom_color_panel")
-            .exact_width(340.0)
+            .exact_width(345.0)
             .show_inside(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.heading("VTEX Colorizer");
@@ -1455,11 +1697,13 @@ impl HellcatApp {
                     if let Some(ref dec) = self.custom_decoded_tex {
                         ui.label(
                             RichText::new(format!(
-                                "{}×{}  ·  {}  ·  {} mip(s)",
+                                "{}×{}  ·  {}  ·  {} mip(s)  ·  alpha {}..{}",
                                 dec.width,
                                 dec.height,
                                 dec.format.label(),
-                                dec.mip_count
+                                dec.mip_count,
+                                dec.alpha_min,
+                                dec.alpha_max
                             ))
                             .small()
                             .weak(),
@@ -1475,7 +1719,7 @@ impl HellcatApp {
                     changed |= ui
                         .checkbox(
                             &mut self.custom_color_params.colorize_enabled,
-                            "Exact-Hex Colorize Mode (material-tint compensated)",
+                            "Exact-Hex Colorize (tint compensated)",
                         )
                         .changed();
 
@@ -1484,8 +1728,10 @@ impl HellcatApp {
                             ui.label("Target Hex:");
                             if ui
                                 .add(
-                                    egui::TextEdit::singleline(&mut self.custom_color_params.colorize_hex)
-                                        .desired_width(90.0),
+                                    egui::TextEdit::singleline(
+                                        &mut self.custom_color_params.colorize_hex,
+                                    )
+                                    .desired_width(90.0),
                                 )
                                 .changed()
                             {
@@ -1504,7 +1750,7 @@ impl HellcatApp {
                             }
                         });
                         ui.horizontal(|ui| {
-                            ui.label("Material Tint (g_vColorTint):");
+                            ui.label("Material Tint:");
                             changed |= egui::color_picker::color_edit_button_rgb(
                                 ui,
                                 &mut self.custom_color_params.material_tint,
@@ -1528,8 +1774,11 @@ impl HellcatApp {
                         });
                         changed |= ui
                             .add(
-                                egui::Slider::new(&mut self.custom_color_params.tint_strength, 0.0..=1.0)
-                                    .text("Tint Strength"),
+                                egui::Slider::new(
+                                    &mut self.custom_color_params.tint_strength,
+                                    0.0..=1.0,
+                                )
+                                .text("Tint Strength"),
                             )
                             .changed();
                     }
@@ -1547,10 +1796,18 @@ impl HellcatApp {
                         )
                         .changed();
 
-                    if ui.button("Reset Sliders").clicked() {
-                        self.custom_color_params = ColorAdjustParams::default();
-                        changed = true;
-                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Reset Sliders").clicked() {
+                            self.custom_color_params = ColorAdjustParams::default();
+                            changed = true;
+                        }
+                        if ui
+                            .checkbox(&mut self.custom_show_alpha, "Show Alpha Channel")
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    });
 
                     if changed {
                         self.custom_params_dirty = true;
@@ -1561,39 +1818,62 @@ impl HellcatApp {
 
                     ui.separator();
                     if let Some(ref handle) = self.custom_preview_handle {
-                        let sized = egui::load::SizedTexture::new(handle.id(), Vec2::new(300.0, 300.0));
-                        ui.image(sized);
+                        let preview_size = Vec2::new(310.0, 310.0);
+                        let (rect, _) = ui.allocate_exact_size(preview_size, egui::Sense::hover());
+                        draw_checkerboard(ui.painter(), rect, 12.0);
+                        ui.painter().image(
+                            handle.id(),
+                            rect,
+                            Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
                     } else {
-                        ui.label("No decoded .vtex_c preview loaded.");
+                        ui.label("Select a .vtex_c texture on the left to inspect & recolor.");
                     }
                 });
             });
 
-        // Center: 3D Turntable Viewport
+        // Center: Hardware-Accelerated OpenGL Source 2 Model Viewport
         egui::CentralPanel::default().show_inside(ui, |ui| {
-            let hero_label = mod_entry
-                .summary
-                .detected_hero
-                .as_deref()
-                .unwrap_or(&mod_entry.name);
+            let avail = ui.available_size();
+            let size = Vec2::new(avail.x.max(280.0), avail.y.max(320.0));
 
-            let preview_rgb = if self.custom_color_params.colorize_enabled {
-                parse_hex_rgb(&self.custom_color_params.colorize_hex).unwrap_or([0.82, 0.25, 0.28])
-            } else if self.custom_color_params.tint_strength > 0.05 {
-                self.custom_color_params.tint_rgb
-            } else {
-                let c = theme_accent(self.state.settings.theme);
-                [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0]
+            let Some(ref gl_r) = self.gl_renderer else {
+                ui.centered_and_justified(|ui| {
+                    ui.label("OpenGL renderer unavailable on this system.");
+                });
+                return;
             };
 
-            let avail = ui.available_size();
-            draw_viewport_3d(
+            let has_geo = gl_r.lock().map(|g| g.has_geometry()).unwrap_or(false);
+            let empty_hint = if self.custom_model_loading {
+                Some("Loading Source 2 .vmdl_c mesh & textures...")
+            } else if let Some(ref err) = self.custom_model_error {
+                Some(err.as_str())
+            } else if !has_geo {
+                Some("No 3D geometry loaded for this mod.")
+            } else {
+                None
+            };
+
+            let header = format!(
+                "{}  |  {} tris  |  Left-drag: Orbit · Right-drag: Pan · Scroll: Zoom",
+                if self.custom_model_label.is_empty() {
+                    mod_entry.name.as_str()
+                } else {
+                    self.custom_model_label.as_str()
+                },
+                self.custom_total_tris
+            );
+
+            draw_gl_viewport(
                 ui,
-                &mut self.viewport_3d,
-                hero_label,
-                preview_rgb,
-                &self.preview_hidden_parts,
-                Vec2::new(avail.x.max(260.0), avail.y.max(320.0)),
+                gl_r,
+                &mut self.camera,
+                &self.custom_hidden_submeshes,
+                &header,
+                empty_hint,
+                size,
             );
         });
     }
@@ -1626,19 +1906,17 @@ impl HellcatApp {
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Winner: #{} {}  ⇄  Overridden: #{} {}  ({} shared file(s))",
-                                    c.winner_idx + 1,
-                                    c.winner_name,
-                                    c.loser_idx + 1,
-                                    c.loser_name,
-                                    c.shared_paths.len()
-                                ))
-                                .strong(),
-                            );
-                        });
+                        ui.label(
+                            RichText::new(format!(
+                                "Winner: #{} {}  ⇄  Overridden: #{} {}  ({} shared file(s))",
+                                c.winner_idx + 1,
+                                c.winner_name,
+                                c.loser_idx + 1,
+                                c.loser_name,
+                                c.shared_paths.len()
+                            ))
+                            .strong(),
+                        );
                         ui.horizontal(|ui| {
                             if ui.button(format!("Make '{}' Win", c.loser_name)).clicked() {
                                 fix = Some(ConflictFix::PromoteLoser(c.winner_idx, c.loser_idx));
@@ -1682,7 +1960,7 @@ impl HellcatApp {
 
     fn ui_configs(&mut self, ui: &mut egui::Ui) {
         ui.heading("Loose Config Manager (autoexec.cfg & video.txt)");
-        ui.label("Manages loose config mods with CRC-checked backups. Your manual edits are preserved and Valve-written keybind/boot files are never touched.");
+        ui.label("Manages loose config mods with CRC-checked backups. Manual edits are preserved and Valve keybind/boot files are never touched.");
         ui.add_space(6.0);
 
         ui.horizontal(|ui| {
@@ -1727,7 +2005,9 @@ impl HellcatApp {
                         let names: Vec<String> = m
                             .files
                             .iter()
-                            .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(|s| s.to_string()))
+                            .filter_map(|p| {
+                                p.file_name().and_then(|s| s.to_str()).map(|s| s.to_string())
+                            })
                             .collect();
                         ui.label(RichText::new(names.join(", ")).monospace().weak());
                     });
@@ -1797,7 +2077,9 @@ impl HellcatApp {
                                     .color(Color32::from_rgb(120, 215, 165)),
                             ),
                             Ok(false) => ui.label("Vanilla (unpatched)"),
-                            Err(e) => ui.label(RichText::new(e).color(Color32::from_rgb(245, 110, 110))),
+                            Err(e) => {
+                                ui.label(RichText::new(e).color(Color32::from_rgb(245, 110, 110)))
+                            }
                         };
                         if ui.button("Patch Now").clicked() {
                             match deadlock::patch_gameinfo(&dir, true) {
@@ -1853,6 +2135,44 @@ impl HellcatApp {
                 ui.end_row();
             });
     }
+}
+
+fn draw_checkerboard(painter: &egui::Painter, rect: Rect, cell: f32) {
+    let dark = Color32::from_rgb(38, 38, 44);
+    let light = Color32::from_rgb(56, 56, 64);
+    painter.rect_filled(rect, CornerRadius::same(4), dark);
+    let cols = (rect.width() / cell).ceil() as i32;
+    let rows = (rect.height() / cell).ceil() as i32;
+    for r in 0..rows {
+        for c in 0..cols {
+            if (r + c) % 2 == 0 {
+                let min = egui::pos2(rect.left() + c as f32 * cell, rect.top() + r as f32 * cell);
+                let max = egui::pos2(
+                    (min.x + cell).min(rect.right()),
+                    (min.y + cell).min(rect.bottom()),
+                );
+                painter.rect_filled(Rect::from_min_max(min, max), CornerRadius::ZERO, light);
+            }
+        }
+    }
+}
+
+fn pick_primary_model(models: &[String]) -> Option<String> {
+    let mut ranked: Vec<&String> = models.iter().collect();
+    ranked.sort_by_key(|p| {
+        let lower = p.to_ascii_lowercase();
+        let penalty = if lower.contains("weapon")
+            || lower.contains("prop")
+            || lower.contains("fx")
+            || lower.contains("gib")
+        {
+            1000
+        } else {
+            0
+        };
+        penalty + p.len()
+    });
+    ranked.first().map(|s| (*s).clone())
 }
 
 fn read_entry_from_mod(mod_entry: &ModEntry, internal_path: &str) -> Option<Vec<u8>> {
@@ -1978,13 +2298,15 @@ fn apply_theme(ctx: &egui::Context, theme: LauncherTheme) {
             visuals.panel_fill = Color32::from_rgb(18, 17, 21);
             visuals.window_fill = Color32::from_rgb(24, 22, 27);
             visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(28, 26, 32);
-            visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(54, 46, 52));
+            visuals.widgets.noninteractive.bg_stroke =
+                Stroke::new(1.0_f32, Color32::from_rgb(54, 46, 52));
         }
         LauncherTheme::OccultGold => {
             visuals.panel_fill = Color32::from_rgb(20, 19, 17);
             visuals.window_fill = Color32::from_rgb(28, 26, 22);
             visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(34, 31, 26);
-            visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(68, 59, 44));
+            visuals.widgets.noninteractive.bg_stroke =
+                Stroke::new(1.0_f32, Color32::from_rgb(68, 59, 44));
         }
         LauncherTheme::MidnightSlate => {
             visuals.panel_fill = Color32::from_rgb(15, 20, 28);
