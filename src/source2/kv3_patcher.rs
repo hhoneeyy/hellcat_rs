@@ -330,7 +330,7 @@ impl Kv3V4Writer {
         }
     }
 
-fn finish(mut self, format_guid: [u8; 16]) -> Result<Vec<u8>, String> {
+    fn finish(mut self, format_guid: [u8; 16]) -> Result<Vec<u8>, String> {
         self.bytes4[0] = self.strings.len() as u32;
 
         let mut payload = Vec::new();
@@ -380,6 +380,7 @@ fn finish(mut self, format_guid: [u8; 16]) -> Result<Vec<u8>, String> {
         out.extend_from_slice(&payload);
         Ok(out)
     }
+}
 
 fn encode_kv3_v4(root: &Value, format_guid: [u8; 16]) -> Result<Vec<u8>, String> {
     let mut w = Kv3V4Writer::new();
@@ -389,12 +390,19 @@ fn encode_kv3_v4(root: &Value, format_guid: [u8; 16]) -> Result<Vec<u8>, String>
 
 fn looks_like_resource_path(s: &str) -> bool {
     let l = s.to_ascii_lowercase();
-    [".vmat", ".vmesh", ".vmdl", ".vtex", ".vsnd", ".vpcf", ".vnmgraph", ".vnmskel", ".vphys", ".vdata"]
-        .iter()
-        .any(|ext| l.ends_with(ext))
+    [
+        ".vmat", ".vmesh", ".vmdl", ".vtex", ".vsnd", ".vpcf", ".vnmgraph", ".vnmskel", ".vphys",
+        ".vdata",
+    ]
+    .iter()
+    .any(|ext| l.ends_with(ext))
 }
 
-fn rebuild_resource_container(version: u16, blocks: &[([u8; 4], Vec<u8>)], streaming: &[u8]) -> Vec<u8> {
+fn rebuild_resource_container(
+    version: u16,
+    blocks: &[([u8; 4], Vec<u8>)],
+    streaming: &[u8],
+) -> Vec<u8> {
     let table_len = 16 + blocks.len() * 12;
     let mut data_section = Vec::new();
     let mut block_offsets = Vec::with_capacity(blocks.len());
