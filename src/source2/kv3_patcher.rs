@@ -356,7 +356,6 @@ impl Kv3V4Writer {
             payload.push(0);
         }
         payload.extend_from_slice(&self.types);
-        payload.extend_from_slice(&KV3_TRAILER.to_le_bytes());
 
         let uncompressed_size = payload.len() as u32;
         let mut out = Vec::with_capacity(72 + payload.len());
@@ -378,6 +377,8 @@ impl Kv3V4Writer {
         out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&payload);
+        out.extend_from_slice(&payload);
+        out.extend_from_slice(&KV3_TRAILER.to_le_bytes());
         Ok(out)
     }
 }
