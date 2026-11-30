@@ -1,9 +1,12 @@
+use crate::source2::resource::Source2Resource;
 use crate::source2::vtex;
-use crate::vpk::{normalize_path, VpkArchive};
+use crate::vpk::{self, normalize_path, VpkArchive};
 use heatel::export::{export_model, ExportedModel, ModelOptions};
-use heatel::{DirSource, Texture, Vpk};
-use std::collections::HashMap;
+use heatel::{DirSource, Vpk};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
 pub struct LoadedTexture {
@@ -35,87 +38,184 @@ pub struct LoadedModel {
     pub total_triangles: usize,
 }
 
-/// Loads a Source 2 `.vmdl_c` from the mod's VPKs, or falls back to Deadlock's base
-/// `game/citadel/pak01_dir.vpk` for texture-only mods.
+/// Loads a Source 2 `.vmdl_c` from Mod VPKs + Base Deadlock `pak01_dir.vpk` (mod overrides base).
+/// Strips Deadlock ORM materials during `heatel` mesh export so AO/ORM packing never fails,
+/// then resolves each `.vmat_c` -> diffuse `.vtex_c` directly from the merged VPK stack.
 pub fn load_model_from_mod(
     mod_vpks: &[PathBuf],
     requested_model: Option<&str>,
     mod_textures_hint: &[String],
     deadlock_dir: Option<&Path>,
 ) -> Result<LoadedModel, String> {
-    let mut mod_err: Option<String> = None;
+    let mod_archives: Vec<VpkArchive> = mod_vpks
+        .iter()
+        .filter_map(|p| VpkArchive::open(p).ok())
+        .collect();
+    let base_archive: Option<VpkArchive> = deadlock_dir
+        .map(|d| d.join("game").join("citadel").join("pak01_dir.vpk"))
+        .and_then(|p| VpkArchive::open(p).ok());
 
-    // 1. Try loading the requested `.vmdl_c` directly from the mod VPKs
-    if let Some(model_path) = requested_model {
-        if let Some(parent) = mod_vpks.first().and_then(|p| p.parent()) {
-            let src = DirSource::new(parent);
-            let mut opened: Vec<Vpk> = Vec::new();
-            for p in mod_vpks {
-                if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
-                    if let Ok(v) = Vpk::open(&src, fname) {
-                        opened.push(v);
-                    }
-                }
+    let model_path = if let Some(req) = requested_model {
+        normalize_path(req)
+    } else if let Some(ref base) = base_archive {
+        find_matching_base_model(base, mod_textures_hint).ok_or_else(|| {
+            "Could not match a base hero .vmdl_c for this texture-only mod.".to_string()
+        })?
+    } else {
+        return Err(
+            "Texture-only mod: set your Deadlock folder in Settings to preview on the base hero model."
+                .to_string(),
+        );
+    };
+
+    let vmdl_bytes = read_merged(&mod_archives, base_archive.as_ref(), &model_path).ok_or_else(
+        || format!("Could not read '{model_path}' from mod VPKs or Deadlock pak01_dir.vpk."),
+    )?;
+
+    // Gather external `.vmesh_c` geometry files and `.vmat` references from RERL blocks
+    let mut geom_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    geom_files.insert(model_path.clone(), vmdl_bytes.clone());
+
+    let mut vmat_refs: Vec<String> = Vec::new();
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut stack: Vec<Vec<u8>> = vec![vmdl_bytes];
+
+    while let Some(bytes) = stack.pop() {
+        let Ok(res) = Source2Resource::parse(&bytes) else {
+            continue;
+        };
+        for raw_ref in res.parse_rerl_references(&bytes) {
+            let norm = normalize_path(&raw_ref);
+            if !visited.insert(norm.clone()) {
+                continue;
             }
-            let refs: Vec<&Vpk> = opened.iter().collect();
-            if !refs.is_empty() {
-                let uri_fn = |vtex: &str| normalize_path(vtex);
-                let opts = ModelOptions {
-                    skeleton: false,
-                    generator: "hellcat-rs",
-                    ..ModelOptions::new(&uri_fn)
-                };
-                match export_model(&src, &refs, model_path, &opts) {
-                    Ok(exported) => {
-                        return build_loaded_model(model_path, exported, mod_vpks, deadlock_dir);
-                    }
-                    Err(e) => {
-                        mod_err = Some(format!("Mod VPK parse failed for '{model_path}': {e}"));
-                    }
+            if norm.ends_with(".vmesh") || norm.ends_with(".vmesh_c") {
+                let c_path = ensure_c_suffix(&norm);
+                if let Some(mb) = read_merged(&mod_archives, base_archive.as_ref(), &c_path) {
+                    geom_files.insert(c_path, mb.clone());
+                    stack.push(mb);
+                }
+            } else if norm.ends_with(".vmat") || norm.ends_with(".vmat_c") {
+                let no_c = norm.trim_end_matches("_c").to_string();
+                if !vmat_refs.contains(&no_c) {
+                    vmat_refs.push(no_c);
                 }
             }
         }
     }
 
-    // 2. Fallback: load the hero `.vmdl_c` from Deadlock's base `pak01_dir.vpk`
-    //    and apply the mod's `.vtex_c` overrides on top.
-    let Some(dl_dir) = deadlock_dir else {
-        return Err(mod_err.unwrap_or_else(|| {
-            "No .vmdl_c in mod (texture-only mod). Set your Deadlock folder in Settings to preview on the base hero model."
-                .to_string()
-        }));
+    // Attempt A: Geometry-only VPK (no .vmat_c -> skips heatel's Dota ORM packer)
+    let exported = match run_heatel_on_virtual_vpk(&geom_files, &model_path) {
+        Ok(exp) => exp,
+        Err(err_a) => {
+            // Attempt B: Geometry + minimal dummy KV3 .vmat_c stubs (zero textures -> no ORM packing)
+            let mut with_stubs = geom_files.clone();
+            for vmat in &vmat_refs {
+                with_stubs.insert(ensure_c_suffix(vmat), build_dummy_vmat_c(vmat));
+            }
+            run_heatel_on_virtual_vpk(&with_stubs, &model_path)
+                .map_err(|err_b| format!("Failed parsing '{model_path}': geom-only({err_a}) | stub-vmat({err_b})"))?
+        }
     };
 
-    let citadel_dir = dl_dir.join("game").join("citadel");
-    let base_src = DirSource::new(&citadel_dir);
-    let base_pak = Vpk::open(&base_src, "pak01_dir.vpk").map_err(|e| {
-        format!(
-            "{}Base Deadlock pak01_dir.vpk open error: {e}",
-            mod_err.map(|m| format!("{m} | ")).unwrap_or_default()
-        )
-    })?;
-
-    let target_model = if let Some(req) = requested_model {
-        req.to_string()
-    } else {
-        find_matching_base_model(&base_pak, mod_textures_hint).ok_or_else(|| {
-            "Could not match a base hero .vmdl_c for this texture-only mod.".to_string()
-        })?
-    };
-
-    let uri_fn = |vtex: &str| normalize_path(vtex);
-    let opts = ModelOptions {
-        skeleton: false,
-        generator: "hellcat-rs",
-        ..ModelOptions::new(&uri_fn)
-    };
-    let exported = export_model(&base_src, &[&base_pak], &target_model, &opts)
-        .map_err(|e| format!("Failed parsing base model '{target_model}': {e}"))?;
-
-    build_loaded_model(&target_model, exported, mod_vpks, Some(dl_dir))
+    build_loaded_model(
+        &model_path,
+        exported,
+        &vmat_refs,
+        &mod_archives,
+        base_archive.as_ref(),
+    )
 }
 
-fn find_matching_base_model(base_pak: &Vpk, mod_textures_hint: &[String]) -> Option<String> {
+fn run_heatel_on_virtual_vpk(
+    files: &BTreeMap<String, Vec<u8>>,
+    model_path: &str,
+) -> Result<ExportedModel, String> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_dir = std::env::temp_dir().join(format!("hellcat_vmdl_{}_{}", std::process::id(), nanos));
+    fs::create_dir_all(&tmp_dir).map_err(|e| format!("temp dir error: {e}"))?;
+
+    let vpk_name = "virtual_dir.vpk";
+    let vpk_path = tmp_dir.join(vpk_name);
+    let result = (|| {
+        vpk::write_single_file_vpk(&vpk_path, files)?;
+        let src = DirSource::new(&tmp_dir);
+        let pak = Vpk::open(&src, vpk_name).map_err(|e| format!("Vpk::open: {e}"))?;
+        let uri_fn = |vtex: &str| normalize_path(vtex);
+        let opts = ModelOptions {
+            skeleton: false,
+            generator: "hellcat-rs",
+            ..ModelOptions::new(&uri_fn)
+        };
+        export_model(&src, &[&pak], model_path, &opts).map_err(|e| e.to_string())
+    })();
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+    result
+}
+
+fn build_dummy_vmat_c(material_name: &str) -> Vec<u8> {
+    let escaped = material_name.replace('"', "");
+    let kv3 = format!(
+        "<!-- kv3 encoding:text:version{{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d}} format:generic:version{{7412167c-06e9-4698-aff2-e63eb59037e7}} -->\n\
+{{\n\
+\tm_materialName = \"{escaped}\"\n\
+\tm_shaderName = \"simple.vfx\"\n\
+\tm_intParams = []\n\
+\tm_floatParams = []\n\
+\tm_vectorParams = []\n\
+\tm_textureParams = []\n\
+\tm_dynamicParams = []\n\
+\tm_dynamicTextureParams = []\n\
+\tm_intAttributes = []\n\
+\tm_floatAttributes = []\n\
+\tm_vectorAttributes = []\n\
+\tm_stringAttributes = []\n\
+}}\n"
+    );
+    let data = kv3.as_bytes();
+    let data_size = data.len() as u32;
+    let file_size = 28u32 + data_size;
+
+    let mut out = Vec::with_capacity(file_size as usize);
+    out.extend_from_slice(&file_size.to_le_bytes());
+    out.extend_from_slice(&12u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&8u32.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(b"DATA");
+    out.extend_from_slice(&8u32.to_le_bytes());
+    out.extend_from_slice(&data_size.to_le_bytes());
+    out.extend_from_slice(data);
+    out
+}
+
+fn ensure_c_suffix(path: &str) -> String {
+    if path.ends_with("_c") {
+        path.to_string()
+    } else {
+        format!("{path}_c")
+    }
+}
+
+fn read_merged(
+    mod_archives: &[VpkArchive],
+    base_archive: Option<&VpkArchive>,
+    path: &str,
+) -> Option<Vec<u8>> {
+    let norm = normalize_path(path);
+    for a in mod_archives {
+        if let Ok(bytes) = a.read_file(&norm) {
+            return Some(bytes);
+        }
+    }
+    base_archive.and_then(|b| b.read_file(&norm).ok())
+}
+
+fn find_matching_base_model(base_pak: &VpkArchive, mod_textures_hint: &[String]) -> Option<String> {
     let mut folders: Vec<String> = Vec::new();
     for tex in mod_textures_hint {
         let lower = normalize_path(tex);
@@ -132,16 +232,17 @@ fn find_matching_base_model(base_pak: &Vpk, mod_textures_hint: &[String]) -> Opt
 
     for folder in &folders {
         let mut candidates: Vec<String> = base_pak
-            .entries()
-            .filter(|e| e.ext() == "vmdl_c")
-            .map(|e| normalize_path(&e.path().to_string()))
+            .entries
+            .keys()
             .filter(|p| {
-                p.contains(&format!("/{folder}/"))
+                p.ends_with(".vmdl_c")
+                    && p.contains(&format!("/{folder}/"))
                     && !p.contains("weapon")
                     && !p.contains("prop")
                     && !p.contains("fx")
                     && !p.contains("gib")
             })
+            .cloned()
             .collect();
         candidates.sort_by_key(|p| p.len());
         if let Some(best) = candidates.into_iter().next() {
@@ -154,8 +255,9 @@ fn find_matching_base_model(base_pak: &Vpk, mod_textures_hint: &[String]) -> Opt
 fn build_loaded_model(
     model_path: &str,
     exported: ExportedModel,
-    mod_vpks: &[PathBuf],
-    deadlock_dir: Option<&Path>,
+    vmat_refs: &[String],
+    mod_archives: &[VpkArchive],
+    base_archive: Option<&VpkArchive>,
 ) -> Result<LoadedModel, String> {
     let doc = gltf::Gltf::from_slice(&exported.glb)
         .map_err(|e| format!("Failed reading exported glTF: {e}"))?;
@@ -163,58 +265,6 @@ fn build_loaded_model(
         .blob
         .as_deref()
         .ok_or_else(|| "Exported glTF missing binary buffer".to_string())?;
-
-    // Open VPKs once for texture decoding (mod VPKs take priority over base game)
-    let mod_archives: Vec<VpkArchive> = mod_vpks
-        .iter()
-        .filter_map(|p| VpkArchive::open(p).ok())
-        .collect();
-    let base_archive: Option<VpkArchive> = deadlock_dir
-        .map(|d| d.join("game").join("citadel").join("pak01_dir.vpk"))
-        .and_then(|p| VpkArchive::open(p).ok());
-
-    let mut uri_to_vtex_c: HashMap<String, String> = HashMap::new();
-    let mut textures: HashMap<String, LoadedTexture> = HashMap::new();
-
-    for img_ref in &exported.textures {
-        let norm_vtex = normalize_path(&img_ref.vtex);
-        let vtex_c_path = if norm_vtex.ends_with("_c") {
-            norm_vtex
-        } else {
-            format!("{norm_vtex}_c")
-        };
-        uri_to_vtex_c.insert(img_ref.uri.clone(), vtex_c_path.clone());
-
-        let raw = read_from_archives(&mod_archives, &vtex_c_path)
-            .or_else(|| base_archive.as_ref().and_then(|b| b.read_file(&vtex_c_path).ok()));
-
-        if let Some(bytes) = raw {
-            let decoded = Texture::parse(&bytes)
-                .ok()
-                .and_then(|t| img_ref.to_png(&t).ok())
-                .and_then(|png| image::load_from_memory(&png).ok())
-                .map(|img| {
-                    let rgba = img.to_rgba8();
-                    let (w, h) = (rgba.width(), rgba.height());
-                    LoadedTexture {
-                        width: w,
-                        height: h,
-                        rgba: normalize_display_rgba(rgba.into_raw()),
-                    }
-                })
-                .or_else(|| {
-                    vtex::decode_vtex(&bytes).ok().map(|d| LoadedTexture {
-                        width: d.width,
-                        height: d.height,
-                        rgba: normalize_display_rgba(d.rgba),
-                    })
-                });
-
-            if let Some(tex) = decoded {
-                textures.insert(img_ref.uri.clone(), tex);
-            }
-        }
-    }
 
     let mut submeshes: Vec<LoadedSubMesh> = Vec::new();
     let identity = [
@@ -226,21 +276,57 @@ fn build_loaded_model(
 
     for scene in doc.scenes() {
         for node in scene.nodes() {
-            collect_node_meshes(&node, identity, blob, &uri_to_vtex_c, &mut submeshes);
+            collect_node_meshes(&node, identity, blob, &mut submeshes);
         }
     }
-
     if submeshes.is_empty() {
         for mesh in doc.meshes() {
-            extract_mesh(&mesh, identity, blob, &uri_to_vtex_c, &mut submeshes);
+            extract_mesh(&mesh, identity, blob, &mut submeshes);
         }
     }
-
     if submeshes.is_empty() {
         return Err(format!("Model '{model_path}' contained no renderable triangles."));
     }
 
-    // Compute world bounds for camera auto-framing
+    // Filter out Deadlock inverted outline/jitter shells when main hero submeshes exist
+    let non_outline: Vec<LoadedSubMesh> = submeshes
+        .iter()
+        .filter(|sm| {
+            let l = sm.material_name.to_ascii_lowercase();
+            !l.contains("outline") && !l.contains("jitter") && !l.contains("shadow_proxy")
+        })
+        .cloned()
+        .collect();
+    if !non_outline.is_empty() {
+        submeshes = non_outline;
+    }
+
+    // Resolve each submesh's real `.vmat_c` -> diffuse `.vtex_c` from Mod VPKs + Base Deadlock VPK
+    let mut textures: HashMap<String, LoadedTexture> = HashMap::new();
+    for sm in &mut submeshes {
+        if let Some(vtex_c) =
+            resolve_diffuse_vtex(&sm.material_name, vmat_refs, mod_archives, base_archive)
+        {
+            if !textures.contains_key(&vtex_c) {
+                if let Some(raw) = read_merged(mod_archives, base_archive, &vtex_c) {
+                    if let Ok(decoded) = vtex::decode_vtex(&raw) {
+                        let (w, h, rgba) = decoded.downscale_for_preview(1024);
+                        let display = if decoded.alpha_max < 8 {
+                            vtex::make_opaque_preview(&rgba)
+                        } else {
+                            rgba
+                        };
+                        textures.insert(vtex_c.clone(), LoadedTexture { width: w, height: h, rgba: display });
+                    }
+                }
+            }
+            if textures.contains_key(&vtex_c) {
+                sm.texture_key = Some(vtex_c.clone());
+                sm.vtex_path = Some(vtex_c);
+            }
+        }
+    }
+
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];
     let mut total_triangles = 0usize;
@@ -276,38 +362,115 @@ fn build_loaded_model(
     })
 }
 
-fn read_from_archives(archives: &[VpkArchive], path: &str) -> Option<Vec<u8>> {
-    for a in archives {
-        if let Ok(bytes) = a.read_file(path) {
-            return Some(bytes);
+fn resolve_diffuse_vtex(
+    mat_name: &str,
+    vmat_refs: &[String],
+    mod_archives: &[VpkArchive],
+    base_archive: Option<&VpkArchive>,
+) -> Option<String> {
+    let norm_mat = normalize_path(mat_name);
+    let mat_stem = norm_mat
+        .rsplit('/')
+        .next()
+        .unwrap_or(&norm_mat)
+        .trim_end_matches(".vmat_c")
+        .trim_end_matches(".vmat");
+
+    // Find the matching `.vmat` path from the model's RERL list
+    let matched_vmat = vmat_refs
+        .iter()
+        .find(|v| *v == &norm_mat || ensure_c_suffix(v) == norm_mat)
+        .or_else(|| {
+            vmat_refs.iter().find(|v| {
+                let s = v.rsplit('/').next().unwrap_or(v).trim_end_matches(".vmat");
+                s == mat_stem
+            })
+        })
+        .cloned()
+        .unwrap_or_else(|| norm_mat.clone());
+
+    let vmat_c_path = if matched_vmat.ends_with(".vmat_c") {
+        matched_vmat
+    } else if matched_vmat.ends_with(".vmat") {
+        format!("{matched_vmat}_c")
+    } else {
+        format!("{matched_vmat}.vmat_c")
+    };
+
+    // Inspect the real `.vmat_c` RERL block and pick its highest-scoring diffuse/color `.vtex_c`
+    if let Some(vmat_bytes) = read_merged(mod_archives, base_archive, &vmat_c_path) {
+        if let Ok(res) = Source2Resource::parse(&vmat_bytes) {
+            let mut candidates: Vec<(i32, String)> = res
+                .parse_rerl_references(&vmat_bytes)
+                .into_iter()
+                .map(|r| normalize_path(&r))
+                .filter(|r| r.ends_with(".vtex") || r.ends_with(".vtex_c"))
+                .map(|r| {
+                    let c = ensure_c_suffix(&r);
+                    (score_diffuse_vtex(&c), c)
+                })
+                .filter(|(score, _)| *score > -50)
+                .collect();
+            candidates.sort_by(|a, b| b.0.cmp(&a.0));
+            if let Some((_, best)) = candidates.into_iter().next() {
+                return Some(best);
+            }
         }
     }
+
+    // Fallback: match by part token against mod `.vtex_c` files
+    let part_token = mat_stem.rsplit('_').next().unwrap_or(mat_stem);
+    if part_token.len() >= 3 {
+        let mut best: Option<(i32, String)> = None;
+        for a in mod_archives {
+            for p in a.entries.keys().filter(|k| k.ends_with(".vtex_c") && k.contains(part_token)) {
+                let sc = score_diffuse_vtex(p);
+                if sc > 0 && best.as_ref().map(|(b, _)| sc > *b).unwrap_or(true) {
+                    best = Some((sc, p.clone()));
+                }
+            }
+        }
+        if let Some((_, path)) = best {
+            return Some(path);
+        }
+    }
+
     None
 }
 
-fn normalize_display_rgba(mut rgba: Vec<u8>) -> Vec<u8> {
-    let max_a = rgba.chunks_exact(4).map(|p| p[3]).max().unwrap_or(255);
-    if max_a < 8 {
-        for px in rgba.chunks_exact_mut(4) {
-            px[3] = 255;
+fn score_diffuse_vtex(path: &str) -> i32 {
+    let fname = path.rsplit('/').next().unwrap_or(path);
+    let mut score = 0;
+    if fname.contains("diffuse") || fname.contains("albedo") || fname.contains("basecolor") {
+        score += 100;
+    }
+    if fname.contains("color") && !fname.contains("altcolor") {
+        score += 80;
+    }
+    for bad in [
+        "normal", "rough", "metal", "_ao_", "_ao.", "mask", "emissive", "detail",
+        "rim", "spec", "reveal", "tint", "trans", "illum", "warp", "fresnel", "ramp",
+        "selfillum", "opacity", "height", "bent", "curv",
+    ] {
+        if fname.contains(bad) {
+            score -= 120;
         }
     }
-    rgba
+    score
 }
 
 fn collect_node_meshes(
     node: &gltf::Node<'_>,
     parent_mat: [[f32; 4]; 4],
     blob: &[u8],
-    uri_to_vtex_c: &HashMap<String, String>,
     out: &mut Vec<LoadedSubMesh>,
 ) {
     let world = mul_mat4(parent_mat, node.transform().matrix());
     if let Some(mesh) = node.mesh() {
-        extract_mesh(&mesh, world, blob, uri_to_vtex_c, out);
+        extract_mesh(&mesh, world, blob, out);
     }
     for child in node.children() {
-        collect_node_meshes(&child, world, blob, uri_to_vtex_c, out);
+        collect_node_meshes(&child, world, blob, out);
     }
 }
 
@@ -315,7 +478,6 @@ fn extract_mesh(
     mesh: &gltf::Mesh<'_>,
     world: [[f32; 4]; 4],
     blob: &[u8],
-    uri_to_vtex_c: &HashMap<String, String>,
     out: &mut Vec<LoadedSubMesh>,
 ) {
     let mesh_name = mesh.name().unwrap_or("mesh");
@@ -365,31 +527,20 @@ fn extract_mesh(
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("{mesh_name}_{p_idx}"));
 
-        let pbr = mat.pbr_metallic_roughness();
-        let base_color = pbr.base_color_factor();
-        let texture_key = pbr.base_color_texture().and_then(|info| {
-            match info.texture().source().source() {
-                gltf::image::Source::Uri { uri, .. } => Some(uri.to_string()),
-                gltf::image::Source::View { .. } => None,
-            }
-        });
-        let vtex_path = texture_key
-            .as_ref()
-            .and_then(|u| uri_to_vtex_c.get(u).cloned());
-
         let clean_label = mat_name
             .rsplit('/')
             .next()
             .unwrap_or(&mat_name)
+            .trim_end_matches(".vmat_c")
             .trim_end_matches(".vmat")
             .to_string();
 
         out.push(LoadedSubMesh {
             name: clean_label,
             material_name: mat_name,
-            texture_key,
-            vtex_path,
-            base_color,
+            texture_key: None,
+            vtex_path: None,
+            base_color: [1.0, 1.0, 1.0, 1.0],
             vertices,
             indices,
         });
@@ -403,9 +554,7 @@ fn compute_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
         if i0 >= positions.len() || i1 >= positions.len() || i2 >= positions.len() {
             continue;
         }
-        let a = positions[i0];
-        let b = positions[i1];
-        let c = positions[i2];
+        let (a, b, c) = (positions[i0], positions[i1], positions[i2]);
         let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
         let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
         let n = [
