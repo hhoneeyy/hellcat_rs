@@ -330,22 +330,26 @@ impl Kv3V4Writer {
         }
     }
 
-    fn finish(mut self, format_guid: [u8; 16]) -> Result<Vec<u8>, String> {
+fn finish(mut self, format_guid: [u8; 16]) -> Result<Vec<u8>, String> {
         self.bytes4[0] = self.strings.len() as u32;
 
         let mut payload = Vec::new();
         payload.extend_from_slice(&self.bytes1);
-        while payload.len() % 4 != 0 {
-            payload.push(0);
+        if !self.bytes4.is_empty() {
+            while payload.len() % 4 != 0 {
+                payload.push(0);
+            }
+            for v in &self.bytes4 {
+                payload.extend_from_slice(&v.to_le_bytes());
+            }
         }
-        for v in &self.bytes4 {
-            payload.extend_from_slice(&v.to_le_bytes());
-        }
-        while payload.len() % 8 != 0 {
-            payload.push(0);
-        }
-        for v in &self.bytes8 {
-            payload.extend_from_slice(&v.to_le_bytes());
+        if !self.bytes8.is_empty() {
+            while payload.len() % 8 != 0 {
+                payload.push(0);
+            }
+            for v in &self.bytes8 {
+                payload.extend_from_slice(&v.to_le_bytes());
+            }
         }
         for s in &self.strings {
             payload.extend_from_slice(s.as_bytes());
@@ -376,7 +380,6 @@ impl Kv3V4Writer {
         out.extend_from_slice(&payload);
         Ok(out)
     }
-}
 
 fn encode_kv3_v4(root: &Value, format_guid: [u8; 16]) -> Result<Vec<u8>, String> {
     let mut w = Kv3V4Writer::new();
@@ -434,6 +437,7 @@ mod tests {
     fn roundtrip_kv3_v4_with_heatel() {
         let sample = json!({
             "m_sceneObjects": [{
+                "m_vMinBounds": [-12.5, 0.0, 1.0],
                 "m_drawCalls": [{
                     "m_material": "models/heroes_wip/werewolf/materials/werewolf_hoodie.vmat",
                     "m_nIndexCount": 1234,
@@ -445,7 +449,8 @@ mod tests {
         let encoded = encode_kv3_v4(&sample, GENERIC_FORMAT_GUID).expect("encode kv3 v4");
         let decoded = heatel::kv3::decode(&encoded).expect("heatel must decode our kv3 v4");
         let back = serde_json::to_value(&decoded).expect("serialize");
-        let calls = &back["m_sceneObjects"][0]["m_drawCalls"];
+        let root = unwrap_kv3_root(&back).expect("root");
+        let calls = &root["m_sceneObjects"][0]["m_drawCalls"];
         assert_eq!(calls[0]["m_nIndexCount"], 1234);
         assert_eq!(
             calls[0]["m_material"],
