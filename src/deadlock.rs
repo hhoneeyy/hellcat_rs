@@ -156,8 +156,12 @@ pub fn patch_gameinfo(deadlock_dir: &Path, enable_addons: bool) -> Result<String
         });
     }
 
-    fs::write(&path, updated)
-        .map_err(|e| format!("Failed writing '{}' (check read-only permissions): {e}", path.display()))?;
+    fs::write(&path, updated).map_err(|e| {
+        format!(
+            "Failed writing '{}' (check read-only permissions): {e}",
+            path.display()
+        )
+    })?;
 
     Ok(if enable_addons {
         "Patched gameinfo.gi to load citadel/addons.".to_string()
@@ -195,7 +199,6 @@ fn transform_gameinfo_text(text: &str, enable_addons: bool) -> Result<String, St
                 && tokens[1].eq_ignore_ascii_case("citadel/addons");
 
             if !enable_addons && is_addons_line {
-                // Skip this line to revert to vanilla
                 continue;
             }
 
@@ -249,7 +252,6 @@ pub struct DeployReport {
 
 /// Deploys enabled VPK mods (plus non-destructive overlay VPKs) as `pak01_dir.vpk`..`pak99_dir.vpk`
 /// and applies loose config mods with CRC-checked backup/restore.
-/// All file handles are closed before returning so Steam updates are never blocked.
 pub fn deploy_mods(
     deadlock_dir: &Path,
     mods: &[ModEntry],
@@ -260,7 +262,8 @@ pub fn deploy_mods(
     let cfg = cfg_dir(deadlock_dir);
     fs::create_dir_all(&addons).map_err(|e| format!("Failed creating addons dir: {e}"))?;
     fs::create_dir_all(&cfg).map_err(|e| format!("Failed creating cfg dir: {e}"))?;
-    fs::create_dir_all(cfg_backups_dir).map_err(|e| format!("Failed creating cfg backups dir: {e}"))?;
+    fs::create_dir_all(cfg_backups_dir)
+        .map_err(|e| format!("Failed creating cfg backups dir: {e}"))?;
 
     let manifest_path = addons.join(MANIFEST_FILENAME);
     let prev_manifest: DeployManifest = fs::read_to_string(&manifest_path)
@@ -268,7 +271,6 @@ pub fn deploy_mods(
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
 
-    // 1. Remove previously managed pakXX_dir.vpk files (never touches unknown/foreign files)
     for old_vpk in &prev_manifest.deployed_vpks {
         let p = addons.join(old_vpk);
         if p.exists() {
@@ -280,13 +282,13 @@ pub fn deploy_mods(
     let mut report = DeployReport::default();
     let mut pak_index: u32 = 1;
 
-    // 2. Deploy enabled VPK mods in load order (lower pak number wins in Source 2)
     for m in mods.iter().filter(|m| m.enabled && m.kind == ModKind::Vpk) {
-        // Deploy overlay VPK FIRST so it wins over the original mod without editing the original file
         let overlay_path = overlays_dir.join(format!("{}_overlay.vpk", m.id));
         if m.has_overlay && overlay_path.is_file() {
             if pak_index > 99 {
-                report.warnings.push("Reached Deadlock's 99 pakXX_dir.vpk slot limit!".to_string());
+                report
+                    .warnings
+                    .push("Reached Deadlock's 99 pakXX_dir.vpk slot limit!".to_string());
                 break;
             }
             let target_name = format!("pak{pak_index:02}_dir.vpk");
@@ -299,11 +301,17 @@ pub fn deploy_mods(
 
         for src_vpk in &m.files {
             if !src_vpk.is_file() {
-                report.warnings.push(format!("Missing VPK file for '{}': {}", m.name, src_vpk.display()));
+                report.warnings.push(format!(
+                    "Missing VPK file for '{}': {}",
+                    m.name,
+                    src_vpk.display()
+                ));
                 continue;
             }
             if pak_index > 99 {
-                report.warnings.push("Reached Deadlock's 99 pakXX_dir.vpk slot limit!".to_string());
+                report
+                    .warnings
+                    .push("Reached Deadlock's 99 pakXX_dir.vpk slot limit!".to_string());
                 break;
             }
             let target_name = format!("pak{pak_index:02}_dir.vpk");
@@ -315,7 +323,6 @@ pub fn deploy_mods(
         }
     }
 
-    // 3. Collect desired loose config files from enabled Config mods
     let mut desired_cfgs: BTreeMap<String, PathBuf> = BTreeMap::new();
     for m in mods.iter().filter(|m| m.enabled && m.kind == ModKind::Config) {
         for f in &m.files {
@@ -330,12 +337,10 @@ pub fn deploy_mods(
                     .push(format!("Skipped protected game config '{fname}' in '{}'", m.name));
                 continue;
             }
-            // Earlier in load order wins
             desired_cfgs.entry(fname).or_insert_with(|| f.clone());
         }
     }
 
-    // 4. Restore removed config mods (ONLY if the user did not manually edit the file!)
     for (old_cfg, deployed_crc) in &prev_manifest.deployed_cfgs {
         if desired_cfgs.contains_key(old_cfg) {
             continue;
@@ -363,11 +368,11 @@ pub fn deploy_mods(
         }
     }
 
-    // 5. Apply enabled config mods, backing up any pre-existing user file first
     for (fname, src_path) in &desired_cfgs {
         let live_path = cfg.join(fname);
         let backup = cfg_backups_dir.join(fname);
-        if !prev_manifest.deployed_cfgs.contains_key(fname) && live_path.is_file() && !backup.exists() {
+        if !prev_manifest.deployed_cfgs.contains_key(fname) && live_path.is_file() && !backup.exists()
+        {
             let _ = fs::copy(&live_path, &backup);
         }
         let bytes = fs::read(src_path)
@@ -399,7 +404,6 @@ pub fn scan_conflicts(mods: &[ModEntry]) -> Vec<ConflictInfo> {
         }
     }
 
-    // Pair (winner_idx, loser_idx) -> colliding paths
     let mut pairs: BTreeMap<(usize, usize), Vec<String>> = BTreeMap::new();
     for (path, owners) in path_owners {
         if owners.len() < 2 {
@@ -433,6 +437,109 @@ pub fn launch_deadlock(deadlock_dir: &Path, modded: bool) -> Result<String, Stri
     Ok(format!("{msg} Launching Deadlock via Steam..."))
 }
 
+fn restore_managed_cfgs(
+    deadlock_dir: &Path,
+    prev_manifest: &DeployManifest,
+    cfg_backups_dir: &Path,
+) -> (usize, Vec<String>) {
+    let cfg = cfg_dir(deadlock_dir);
+    let mut restored = 0usize;
+    let mut notes = Vec::new();
+
+    for (old_cfg, deployed_crc) in &prev_manifest.deployed_cfgs {
+        let live_path = cfg.join(old_cfg);
+        if live_path.is_file() {
+            if let Ok(live_bytes) = fs::read(&live_path) {
+                if crc32fast::hash(&live_bytes) != *deployed_crc {
+                    notes.push(format!("Kept manual edits in cfg/{old_cfg}"));
+                    continue;
+                }
+            }
+        }
+        let backup = cfg_backups_dir.join(old_cfg);
+        if backup.is_file() {
+            let _ = fs::copy(&backup, &live_path);
+            let _ = fs::remove_file(&backup);
+            restored += 1;
+        } else if live_path.is_file() {
+            let _ = fs::remove_file(&live_path);
+            restored += 1;
+        }
+    }
+
+    (restored, notes)
+}
+
+/// Removes only the `pakXX_dir.vpk` files & configs deployed by HELLCAT-RS.
+pub fn clear_deployed_mods(deadlock_dir: &Path, cfg_backups_dir: &Path) -> Result<String, String> {
+    let addons = addons_dir(deadlock_dir);
+    let manifest_path = addons.join(MANIFEST_FILENAME);
+    let prev_manifest: DeployManifest = fs::read_to_string(&manifest_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+
+    let mut removed_paks = 0usize;
+    for old_vpk in &prev_manifest.deployed_vpks {
+        let p = addons.join(old_vpk);
+        if p.is_file() && fs::remove_file(&p).is_ok() {
+            removed_paks += 1;
+        }
+    }
+
+    let (restored_cfgs, notes) = restore_managed_cfgs(deadlock_dir, &prev_manifest, cfg_backups_dir);
+    let _ = fs::remove_file(&manifest_path);
+
+    let mut msg = format!(
+        "Cleared {removed_paks} managed pak(s) from citadel/addons and restored {restored_cfgs} cfg(s)."
+    );
+    if !notes.is_empty() {
+        msg.push_str(&format!(" ({})", notes.join(", ")));
+    }
+    Ok(msg)
+}
+
+/// Deletes ALL `.vpk` files inside `game/citadel/addons/` (including leftover paks from other
+/// mod managers or manual installs) and restores managed configs. Never touches base game files.
+pub fn clear_all_addon_paks(deadlock_dir: &Path, cfg_backups_dir: &Path) -> Result<String, String> {
+    let addons = addons_dir(deadlock_dir);
+    let manifest_path = addons.join(MANIFEST_FILENAME);
+    let prev_manifest: DeployManifest = fs::read_to_string(&manifest_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+
+    let mut removed_paks = 0usize;
+    if addons.is_dir() {
+        let entries = fs::read_dir(&addons)
+            .map_err(|e| format!("Failed reading '{}': {e}", addons.display()))?;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                let is_vpk = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("vpk"))
+                    .unwrap_or(false);
+                if is_vpk && fs::remove_file(&p).is_ok() {
+                    removed_paks += 1;
+                }
+            }
+        }
+    }
+
+    let (restored_cfgs, notes) = restore_managed_cfgs(deadlock_dir, &prev_manifest, cfg_backups_dir);
+    let _ = fs::remove_file(&manifest_path);
+
+    let mut msg = format!(
+        "Wiped {removed_paks} .vpk file(s) from citadel/addons and restored {restored_cfgs} cfg(s)."
+    );
+    if !notes.is_empty() {
+        msg.push_str(&format!(" ({})", notes.join(", ")));
+    }
+    Ok(msg)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,11 +569,9 @@ mod tests {
         assert!(has_addons_search_path(&patched));
         assert!(patched.contains("Game\t\tcitadel/addons"));
 
-        // Patching twice is idempotent
         let patched_again = transform_gameinfo_text(&patched, true).expect("patch2");
         assert_eq!(patched, patched_again);
 
-        // Unpatching reverts cleanly
         let reverted = transform_gameinfo_text(&patched, false).expect("unpatch");
         assert!(!has_addons_search_path(&reverted));
         assert_eq!(reverted, SAMPLE_GAMEINFO);
