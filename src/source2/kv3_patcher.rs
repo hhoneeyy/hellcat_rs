@@ -1,13 +1,9 @@
 use crate::source2::resource::Source2Resource;
 use crate::vpk::normalize_path;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
-const KV3_MAGIC_V4: u32 = 0x4B56_3304;
-const KV3_TRAILER: u32 = 0xFFEE_DD00;
-const GENERIC_FORMAT_GUID: [u8; 16] = [
-    0x7c, 0x16, 0x12, 0x74, 0xe9, 0x06, 0x98, 0x46, 0xaf, 0xf2, 0xe6, 0x3e, 0xb5, 0x90, 0x37, 0xe7,
-];
+const KV3_TEXT_HEADER: &str = "<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:generic:version{7412167c-06e9-4698-aff2-e63eb59037e7} -->\n";
 
 #[derive(Debug, Clone)]
 pub struct DrawCallMeta {
@@ -79,7 +75,8 @@ fn collect_draw_calls_from_value(val: &Value, out: &mut Vec<DrawCallMeta>) {
 }
 
 /// Zeroes `m_nIndexCount` / `m_nVertexCount` / `m_nStartIndex` for hidden materials inside
-/// `.vmdl_c` (`MDAT`) or `.vmesh_c` (`DATA`) and self-verifies via `heatel::kv3::decode`.
+/// `.vmdl_c` (`MDAT`) or `.vmesh_c` (`DATA`), re-encodes that metadata block as Source 2 KV3 text,
+/// self-verifies via `heatel::kv3::decode`, and preserves all binary blocks (`MBUF`, `PHYS`, etc.) verbatim.
 pub fn patch_model_hide_materials(
     resource_bytes: &[u8],
     hidden_materials: &HashSet<String>,
@@ -107,9 +104,8 @@ pub fn patch_model_hide_materials(
                 if let Ok(mut json) = serde_json::to_value(&doc) {
                     let count = zero_hidden_draw_calls(&mut json, hidden_materials);
                     if count > 0 {
-                        let guid = extract_format_guid(raw_slice);
                         let root_val = unwrap_kv3_root(&json).unwrap_or(&json);
-                        let encoded = encode_kv3_v4(root_val, guid)?;
+                        let encoded = encode_kv3_text(root_val);
                         heatel::kv3::decode(&encoded).map_err(|e| {
                             format!("Self-verification of patched KV3 block failed: {e}")
                         })?;
@@ -216,177 +212,101 @@ fn unwrap_kv3_root_mut(val: &mut Value) -> Option<&mut Value> {
     Some(val)
 }
 
-fn extract_format_guid(raw: &[u8]) -> [u8; 16] {
-    if raw.len() >= 20 {
-        let magic = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-        if (0x4B56_3301..=0x4B56_3305).contains(&magic) {
-            let mut g = [0u8; 16];
-            g.copy_from_slice(&raw[4..20]);
-            return g;
-        }
-    }
-    GENERIC_FORMAT_GUID
+fn encode_kv3_text(root: &Value) -> Vec<u8> {
+    let mut out = String::from(KV3_TEXT_HEADER);
+    write_kv3_value(root, 0, &mut out);
+    out.push('\n');
+    out.into_bytes()
 }
 
-struct Kv3V4Writer {
-    bytes1: Vec<u8>,
-    bytes4: Vec<u32>,
-    bytes8: Vec<u64>,
-    types: Vec<u8>,
-    strings: Vec<String>,
-    string_map: HashMap<String, i32>,
-    count_objects: u16,
-    count_arrays: u16,
-}
-
-impl Kv3V4Writer {
-    fn new() -> Self {
-        Self {
-            bytes1: Vec::new(),
-            bytes4: vec![0],
-            bytes8: Vec::new(),
-            types: Vec::new(),
-            strings: Vec::new(),
-            string_map: HashMap::new(),
-            count_objects: 0,
-            count_arrays: 0,
-        }
-    }
-
-    fn intern_string(&mut self, s: &str) -> i32 {
-        if s.is_empty() {
-            return -1;
-        }
-        if let Some(&idx) = self.string_map.get(s) {
-            return idx;
-        }
-        let idx = self.strings.len() as i32;
-        self.strings.push(s.to_string());
-        self.string_map.insert(s.to_string(), idx);
-        idx
-    }
-
-    fn write_value(&mut self, val: &Value) {
-        match val {
-            Value::Null => self.types.push(1),
-            Value::Bool(true) => self.types.push(13),
-            Value::Bool(false) => self.types.push(14),
-            Value::Number(n) => {
-                if let Some(i) = n.as_i64() {
-                    if i == 0 {
-                        self.types.push(15);
-                    } else if i == 1 {
-                        self.types.push(16);
-                    } else if let Ok(i32_v) = i32::try_from(i) {
-                        self.types.push(11);
-                        self.bytes4.push(i32_v as u32);
-                    } else {
-                        self.types.push(3);
-                        self.bytes8.push(i as u64);
-                    }
-                } else if let Some(u) = n.as_u64() {
-                    self.types.push(4);
-                    self.bytes8.push(u);
-                } else {
-                    let f = n.as_f64().unwrap_or(0.0);
-                    if f == 0.0 {
-                        self.types.push(17);
-                    } else if f == 1.0 {
-                        self.types.push(18);
-                    } else {
-                        self.types.push(5);
-                        self.bytes8.push(f.to_bits());
-                    }
-                }
+fn write_kv3_value(val: &Value, indent: usize, out: &mut String) {
+    match val {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => out.push_str(&n.to_string()),
+        Value::String(s) => {
+            if looks_like_resource_path(s) {
+                out.push_str("resource:");
             }
-            Value::String(s) => {
-                if looks_like_resource_path(s) {
-                    self.types.push(6 | 0x80);
-                    self.types.push(1);
-                } else {
-                    self.types.push(6);
-                }
-                let idx = self.intern_string(s);
-                self.bytes4.push(idx as u32);
+            write_quoted_string(s, out);
+        }
+        Value::Array(arr) => {
+            if arr.is_empty() {
+                out.push_str("[]");
+                return;
             }
-            Value::Array(arr) => {
-                self.count_arrays = self.count_arrays.saturating_add(1);
-                self.types.push(8);
-                self.bytes4.push(arr.len() as u32);
+            let simple = arr.iter().all(|v| v.is_number() || v.is_boolean() || v.is_null());
+            if simple {
+                out.push_str("[ ");
+                for (i, item) in arr.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    write_kv3_value(item, indent, out);
+                }
+                out.push_str(" ]");
+            } else {
+                out.push_str("[\n");
                 for item in arr {
-                    self.write_value(item);
+                    push_indent(indent + 1, out);
+                    write_kv3_value(item, indent + 1, out);
+                    out.push_str(",\n");
                 }
+                push_indent(indent, out);
+                out.push(']');
             }
-            Value::Object(map) => {
-                self.count_objects = self.count_objects.saturating_add(1);
-                self.types.push(9);
-                self.bytes4.push(map.len() as u32);
-                for (k, v) in map {
-                    let key_idx = self.intern_string(k);
-                    self.bytes4.push(key_idx as u32);
-                    self.write_value(v);
+        }
+        Value::Object(map) => {
+            if map.is_empty() {
+                out.push_str("{}");
+                return;
+            }
+            out.push_str("{\n");
+            for (k, v) in map {
+                push_indent(indent + 1, out);
+                if is_bare_key(k) {
+                    out.push_str(k);
+                } else {
+                    write_quoted_string(k, out);
                 }
+                out.push_str(" = ");
+                write_kv3_value(v, indent + 1, out);
+                out.push('\n');
             }
+            push_indent(indent, out);
+            out.push('}');
         }
-    }
-
-    fn finish(mut self, format_guid: [u8; 16]) -> Result<Vec<u8>, String> {
-        self.bytes4[0] = self.strings.len() as u32;
-
-        let mut payload = Vec::new();
-        payload.extend_from_slice(&self.bytes1);
-        if !self.bytes4.is_empty() {
-            while payload.len() % 4 != 0 {
-                payload.push(0);
-            }
-            for v in &self.bytes4 {
-                payload.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-        if !self.bytes8.is_empty() {
-            while payload.len() % 8 != 0 {
-                payload.push(0);
-            }
-            for v in &self.bytes8 {
-                payload.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-        for s in &self.strings {
-            payload.extend_from_slice(s.as_bytes());
-            payload.push(0);
-        }
-        payload.extend_from_slice(&self.types);
-
-        let uncompressed_size = payload.len() as u32;
-        let mut out = Vec::with_capacity(72 + payload.len());
-        out.extend_from_slice(&KV3_MAGIC_V4.to_le_bytes());
-        out.extend_from_slice(&format_guid);
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&(self.bytes1.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(self.bytes4.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(self.bytes8.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(self.types.len() as u32).to_le_bytes());
-        out.extend_from_slice(&self.count_objects.to_le_bytes());
-        out.extend_from_slice(&self.count_arrays.to_le_bytes());
-        out.extend_from_slice(&uncompressed_size.to_le_bytes());
-        out.extend_from_slice(&uncompressed_size.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&payload);
-        out.extend_from_slice(&payload);
-        out.extend_from_slice(&KV3_TRAILER.to_le_bytes());
-        Ok(out)
     }
 }
 
-fn encode_kv3_v4(root: &Value, format_guid: [u8; 16]) -> Result<Vec<u8>, String> {
-    let mut w = Kv3V4Writer::new();
-    w.write_value(root);
-    w.finish(format_guid)
+fn push_indent(level: usize, out: &mut String) {
+    for _ in 0..level {
+        out.push('\t');
+    }
+}
+
+fn is_bare_key(k: &str) -> bool {
+    let mut chars = k.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn write_quoted_string(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }
 
 fn looks_like_resource_path(s: &str) -> bool {
@@ -443,7 +363,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn roundtrip_kv3_v4_with_heatel() {
+    fn roundtrip_kv3_text_with_heatel() {
         let sample = json!({
             "m_sceneObjects": [{
                 "m_vMinBounds": [-12.5, 0.0, 1.0],
@@ -455,8 +375,8 @@ mod tests {
                 }]
             }]
         });
-        let encoded = encode_kv3_v4(&sample, GENERIC_FORMAT_GUID).expect("encode kv3 v4");
-        let decoded = heatel::kv3::decode(&encoded).expect("heatel must decode our kv3 v4");
+        let encoded = encode_kv3_text(&sample);
+        let decoded = heatel::kv3::decode(&encoded).expect("heatel must decode our kv3 text");
         let back = serde_json::to_value(&decoded).expect("serialize");
         let root = unwrap_kv3_root(&back).expect("root");
         let calls = &root["m_sceneObjects"][0]["m_drawCalls"];
