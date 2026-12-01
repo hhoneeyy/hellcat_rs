@@ -92,7 +92,7 @@ pub struct HellcatApp {
     gb_thumbs: HashMap<String, TextureHandle>,
     gb_thumbs_requested: HashSet<String>,
 
-    // Preview & Customize (real Source 2 OpenGL renderer + KV3 patcher + VTEX colorizer)
+    // Preview & Customize
     gl_renderer: Option<Arc<Mutex<GlModelRenderer>>>,
     camera: CameraState,
     custom_mod_id: Option<String>,
@@ -805,21 +805,16 @@ impl HellcatApp {
         }
     }
 
-    fn save_overlay_vpk(&mut self) {
-        let Some(mod_id) = self.custom_mod_id.clone() else {
-            return;
-        };
-
+    fn build_overlay_files(
+        &mut self,
+        mod_id: &str,
+    ) -> Result<(BTreeMap<String, Vec<u8>>, usize, usize, Vec<String>), String> {
         let hidden_materials: HashSet<String> = self
             .custom_hidden_submeshes
             .iter()
             .filter_map(|&i| self.custom_submeshes.get(i))
             .map(|sm| sm.material_name.clone())
             .collect();
-
-        if self.custom_staged_overrides.is_empty() && hidden_materials.is_empty() {
-            self.stage_current_texture_override();
-        }
 
         let mut overlay_files = self.custom_staged_overrides.clone();
         let tex_count = overlay_files.len();
@@ -841,44 +836,131 @@ impl HellcatApp {
             );
 
             for (res_path, raw_bytes) in resources {
-                match kv3_patcher::patch_model_hide_materials(&raw_bytes, &hidden_materials) {
-                    Ok((patched, count)) if count > 0 => {
-                        overlay_files.insert(res_path, patched);
-                        hidden_calls += count;
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        self.set_status(format!("Failed patching '{res_path}': {e}"), true);
-                        return;
-                    }
+                let (patched, count) =
+                    kv3_patcher::patch_model_hide_materials(&raw_bytes, &hidden_materials)
+                        .map_err(|e| format!("Failed patching '{res_path}': {e}"))?;
+                if count > 0 {
+                    overlay_files.insert(res_path, patched);
+                    hidden_calls += count;
                 }
             }
         }
 
         if overlay_files.is_empty() {
-            self.set_status(
-                "No texture edits or hidden mesh parts matched for overlay export.",
-                true,
+            return Err(
+                "Uncheck at least one Model Part to remove or stage a texture edit first."
+                    .to_string(),
             );
-            return;
         }
+
+        Ok((
+            overlay_files,
+            tex_count,
+            hidden_calls,
+            hidden_materials.into_iter().collect(),
+        ))
+    }
+
+    fn save_overlay_vpk(&mut self) {
+        let Some(mod_id) = self.custom_mod_id.clone() else {
+            return;
+        };
+        let (overlay_files, tex_count, hidden_calls, hidden_list) =
+            match self.build_overlay_files(&mod_id) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.set_status(e, true);
+                    return;
+                }
+            };
 
         let overlay_path = self.overlays_dir.join(format!("{mod_id}_overlay.vpk"));
         match vpk::write_single_file_vpk(&overlay_path, &overlay_files) {
             Ok(()) => {
                 if let Some(m) = self.state.mods.iter_mut().find(|m| m.id == mod_id) {
                     m.has_overlay = true;
-                    m.hidden_parts = hidden_materials.into_iter().collect();
+                    m.hidden_parts = hidden_list;
                 }
                 self.save_state();
                 self.set_status(
                     format!(
-                        "Saved Overlay VPK ({tex_count} texture(s), {hidden_calls} hidden draw call(s)). Click 'Deploy Mods' to apply in-game!"
+                        "Saved Overlay VPK ({tex_count} tex, {hidden_calls} removed draw call(s)). Click 'Deploy Mods' to apply!"
                     ),
                     false,
                 );
             }
             Err(e) => self.set_status(e, true),
+        }
+    }
+
+    fn export_custom_vpk(&mut self, merge_with_original: bool) {
+        let Some(mod_id) = self.custom_mod_id.clone() else {
+            return;
+        };
+        let (overlay_files, tex_count, hidden_calls, _) = match self.build_overlay_files(&mod_id) {
+            Ok(v) => v,
+            Err(e) => {
+                self.set_status(e, true);
+                return;
+            }
+        };
+
+        let (mod_name, mod_vpks) = self
+            .state
+            .mods
+            .iter()
+            .find(|m| m.id == mod_id)
+            .map(|m| (m.name.clone(), m.files.clone()))
+            .unwrap_or_else(|| ("custom_mod".to_string(), Vec::new()));
+
+        let default_name = if merge_with_original {
+            format!("{mod_name}_custom_dir.vpk")
+        } else {
+            format!("{mod_name}_overlay_dir.vpk")
+        };
+
+        let Some(out_path) = rfd::FileDialog::new()
+            .set_title(if merge_with_original {
+                "Export Standalone Merged VPK"
+            } else {
+                "Export Overlay VPK"
+            })
+            .set_file_name(&default_name)
+            .add_filter("Valve Pak", &["vpk"])
+            .save_file()
+        else {
+            return;
+        };
+
+        let final_files = if merge_with_original {
+            let mut merged = BTreeMap::new();
+            for vpk_path in &mod_vpks {
+                if let Ok(archive) = VpkArchive::open(vpk_path) {
+                    for path in archive.list_files() {
+                        if let Ok(bytes) = archive.read_file(&path) {
+                            merged.insert(path, bytes);
+                        }
+                    }
+                }
+            }
+            for (path, bytes) in overlay_files {
+                merged.insert(path, bytes);
+            }
+            merged
+        } else {
+            overlay_files
+        };
+
+        match vpk::write_single_file_vpk(&out_path, &final_files) {
+            Ok(()) => self.set_status(
+                format!(
+                    "Exported {} ({} files; {tex_count} edited tex, {hidden_calls} removed part draw call(s)).",
+                    out_path.display(),
+                    final_files.len()
+                ),
+                false,
+            ),
+            Err(e) => self.set_status(format!("Export failed: {e}"), true),
         }
     }
 
@@ -1594,12 +1676,30 @@ impl HellcatApp {
                 {
                     self.save_overlay_vpk();
                 }
+                if ui
+                    .button("📤 Export Merged VPK...")
+                    .on_hover_text(
+                        "Export a standalone .vpk with removed parts & recolored textures baked in",
+                    )
+                    .clicked()
+                {
+                    self.export_custom_vpk(true);
+                }
+                if ui
+                    .button("Export Overlay...")
+                    .on_hover_text(
+                        "Export only the patched model & edited textures as an overlay .vpk",
+                    )
+                    .clicked()
+                {
+                    self.export_custom_vpk(false);
+                }
                 if m.has_overlay && ui.button("Delete Overlay").clicked() {
                     self.delete_overlay_vpk(&m.id);
                 }
                 ui.label(
                     RichText::new(format!(
-                        "{} hidden part(s) · {} staged tex",
+                        "{} removed part(s) · {} staged tex",
                         self.custom_hidden_submeshes.len(),
                         self.custom_staged_overrides.len()
                     ))
@@ -1629,7 +1729,7 @@ impl HellcatApp {
             ui.vertical_centered(|ui| {
                 ui.add_space(60.0);
                 ui.heading("Select a VPK Mod to Preview & Customize");
-                ui.label("Loads real Source 2 .vmdl_c 3D meshes + .vtex_c textures with live recoloring and true in-game mesh part hiding via Overlay VPK.");
+                ui.label("Loads real Source 2 .vmdl_c 3D meshes + .vtex_c textures with live recoloring, true in-game mesh part removal, and standalone VPK export.");
             });
             return;
         };
@@ -1661,7 +1761,14 @@ impl HellcatApp {
                     });
 
                 ui.separator();
-                ui.heading(format!("Model Parts ({})", self.custom_submeshes.len()));
+                ui.horizontal(|ui| {
+                    ui.heading(format!("Model Parts ({})", self.custom_submeshes.len()));
+                    if !self.custom_hidden_submeshes.is_empty()
+                        && ui.small_button("Restore All").clicked()
+                    {
+                        self.custom_hidden_submeshes.clear();
+                    }
+                });
                 egui::ScrollArea::vertical()
                     .id_salt("submeshes_scroll")
                     .max_height(200.0)
@@ -1680,7 +1787,7 @@ impl HellcatApp {
                                     if ui
                                         .checkbox(&mut visible, "")
                                         .on_hover_text(
-                                            "Uncheck to hide in 3D & in-game (click Save Overlay VPK)",
+                                            "Uncheck to remove in 3D & in-game (Save or Export VPK)",
                                         )
                                         .changed()
                                     {
@@ -1690,11 +1797,16 @@ impl HellcatApp {
                                             self.custom_hidden_submeshes.insert(i);
                                         }
                                     }
+                                    let is_removed = self.custom_hidden_submeshes.contains(&i);
+                                    let part_text = if is_removed {
+                                        RichText::new(format!("{} [REMOVED]", sm.name))
+                                            .strikethrough()
+                                            .color(Color32::from_rgb(240, 110, 110))
+                                    } else {
+                                        RichText::new(format!("{} ({}t)", sm.name, sm.triangles))
+                                    };
                                     if ui
-                                        .selectable_label(
-                                            false,
-                                            format!("{} ({}t)", sm.name, sm.triangles),
-                                        )
+                                        .selectable_label(false, part_text)
                                         .on_hover_text(&sm.material_name)
                                         .clicked()
                                     {
