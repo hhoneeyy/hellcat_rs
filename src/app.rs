@@ -75,6 +75,7 @@ pub struct HellcatApp {
     status_banner: String,
     status_is_error: bool,
     busy_count: usize,
+    confirm_wipe_addons: bool,
 
     // Locker
     locker_filter: LockerFilter,
@@ -121,10 +122,7 @@ pub struct HellcatApp {
 
 impl HellcatApp {
     pub fn new(cc: &eframe::CreationContext<'_>, pending_one_click: Option<OneClickRequest>) -> Self {
-        let proj = directories::ProjectDirs::from("io", "hellcat-rs", "hellcat-rs");
-        let data_dir = proj
-            .map(|p| p.data_local_dir().to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("./hellcat_data"));
+        let data_dir = resolve_data_dir();
         let mods_dir = data_dir.join("mods");
         let overlays_dir = data_dir.join("overlays");
         let cfg_backups_dir = data_dir.join("cfg_backups");
@@ -134,11 +132,12 @@ impl HellcatApp {
         let _ = fs::create_dir_all(&cfg_backups_dir);
 
         let state_path = data_dir.join("library.json");
-        let state: LibraryState = fs::read_to_string(&state_path)
+        let mut state: LibraryState = fs::read_to_string(&state_path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
 
+        heal_portable_mod_paths(&mut state.mods, &mods_dir);
         apply_theme(&cc.egui_ctx, state.settings.theme);
 
         let gl_renderer = cc
@@ -166,6 +165,7 @@ impl HellcatApp {
             status_banner: initial_banner,
             status_is_error: false,
             busy_count: 0,
+            confirm_wipe_addons: false,
             locker_filter: LockerFilter::All,
             locker_search: String::new(),
             new_preset_name: String::new(),
@@ -976,8 +976,126 @@ impl HellcatApp {
         self.save_state();
         self.set_status("Removed Overlay VPK; original mod untouched.", false);
     }
-}
 
+    fn change_data_dir(&mut self, new_dir: PathBuf, portable_relative: bool) {
+        if new_dir == self.data_dir {
+            self.set_status("Already using that data folder.", false);
+            return;
+        }
+        if new_dir.starts_with(&self.data_dir) {
+            self.set_status(
+                "New data folder cannot be inside the current data folder.",
+                true,
+            );
+            return;
+        }
+
+        if let Err(e) = fs::create_dir_all(&new_dir) {
+            self.set_status(format!("Failed creating folder: {e}"), true);
+            return;
+        }
+
+        for sub in ["mods", "overlays", "cfg_backups"] {
+            let src = self.data_dir.join(sub);
+            let dst = new_dir.join(sub);
+            if src.is_dir() {
+                if let Err(e) = copy_dir_recursive(&src, &dst) {
+                    self.set_status(format!("Failed copying '{sub}': {e}"), true);
+                    return;
+                }
+            } else {
+                let _ = fs::create_dir_all(&dst);
+            }
+        }
+
+        let old_dir = self.data_dir.clone();
+        for m in &mut self.state.mods {
+            for f in &mut m.files {
+                if let Ok(rel) = f.strip_prefix(&old_dir) {
+                    *f = new_dir.join(rel);
+                }
+            }
+        }
+
+        if let Some(ptr_file) = portable_pointer_path() {
+            if portable_relative {
+                let _ = fs::write(&ptr_file, "./hellcat_data");
+            } else if new_dir == default_os_data_dir() {
+                let _ = fs::remove_file(&ptr_file);
+            } else {
+                let _ = fs::write(&ptr_file, new_dir.display().to_string());
+            }
+        }
+
+        self.data_dir = new_dir.clone();
+        self.mods_dir = new_dir.join("mods");
+        self.overlays_dir = new_dir.join("overlays");
+        self.cfg_backups_dir = new_dir.join("cfg_backups");
+        self.save_state();
+
+        self.set_status(
+            format!(
+                "Switched data folder to {} (copied existing mods & overlays).",
+                self.data_dir.display()
+            ),
+            false,
+        );
+    }
+
+    fn clean_orphaned_cache(&mut self) {
+        let mut removed_items = 0usize;
+        let mut freed_bytes = 0u64;
+
+        if let Ok(entries) = fs::read_dir(std::env::temp_dir()) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if p.is_dir() && name.starts_with("hellcat_vmdl_") {
+                    freed_bytes += dir_size_bytes(&p);
+                    if fs::remove_dir_all(&p).is_ok() {
+                        removed_items += 1;
+                    }
+                }
+            }
+        }
+
+        let active_ids: HashSet<&str> = self.state.mods.iter().map(|m| m.id.as_str()).collect();
+        if let Ok(entries) = fs::read_dir(&self.mods_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if p.is_dir() && !active_ids.contains(name.as_str()) {
+                    freed_bytes += dir_size_bytes(&p);
+                    if fs::remove_dir_all(&p).is_ok() {
+                        removed_items += 1;
+                    }
+                }
+            }
+        }
+
+        if let Ok(entries) = fs::read_dir(&self.overlays_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let mod_id = name.strip_suffix("_overlay.vpk").unwrap_or("");
+                    if mod_id.is_empty() || !active_ids.contains(mod_id) {
+                        freed_bytes += p.metadata().map(|m| m.len()).unwrap_or(0);
+                        if fs::remove_file(&p).is_ok() {
+                            removed_items += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        let freed_mb = freed_bytes as f64 / (1024.0 * 1024.0);
+        self.set_status(
+            format!("Cleaned {removed_items} orphaned/temp item(s) ({freed_mb:.2} MB freed)."),
+            false,
+        );
+    }
+}
 impl eframe::App for HellcatApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_background(ctx);
@@ -2285,16 +2403,188 @@ impl HellcatApp {
                 }
                 ui.end_row();
 
-                ui.label("Data Directory:");
-                ui.horizontal(|ui| {
+                ui.label("Data Folder (Portable):");
+                ui.vertical(|ui| {
                     ui.label(RichText::new(self.data_dir.display().to_string()).monospace());
-                    if ui.button("Open Folder").clicked() {
-                        let _ = open::that(&self.data_dir);
-                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Open Folder").clicked() {
+                            let _ = open::that(&self.data_dir);
+                        }
+                        if ui
+                            .button("Make Portable (next to .exe)")
+                            .on_hover_text(
+                                "Stores mods, overlays & settings in ./hellcat_data beside the executable",
+                            )
+                            .clicked()
+                        {
+                            if let Some(exe_dir) = exe_directory() {
+                                self.change_data_dir(exe_dir.join("hellcat_data"), true);
+                            } else {
+                                self.set_status("Could not locate executable directory.", true);
+                            }
+                        }
+                        if ui.button("Change Folder...").clicked() {
+                            if let Some(folder) = rfd::FileDialog::new()
+                                .set_title("Choose Data Folder for Mods, Overlays & Library")
+                                .pick_folder()
+                            {
+                                self.change_data_dir(folder, false);
+                            }
+                        }
+                        if ui.button("Reset Default").clicked() {
+                            self.change_data_dir(default_os_data_dir(), false);
+                        }
+                    });
+                });
+                ui.end_row();
+
+                ui.label("Cleanup & Old Paks:");
+                ui.vertical(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(dir) = self.state.settings.deadlock_dir.clone() {
+                            if ui
+                                .button("Clear Deployed Paks")
+                                .on_hover_text(
+                                    "Removes pakXX_dir.vpk files deployed by HELLCAT-RS & restores cfg backups",
+                                )
+                                .clicked()
+                            {
+                                self.confirm_wipe_addons = false;
+                                match deadlock::clear_deployed_mods(&dir, &self.cfg_backups_dir) {
+                                    Ok(msg) => self.set_status(msg, false),
+                                    Err(e) => self.set_status(e, true),
+                                }
+                            }
+
+                            if !self.confirm_wipe_addons {
+                                if ui
+                                    .button("Wipe ALL Addon Paks...")
+                                    .on_hover_text(
+                                        "Deletes EVERY .vpk inside game/citadel/addons/ (including leftover paks from other tools)",
+                                    )
+                                    .clicked()
+                                {
+                                    self.confirm_wipe_addons = true;
+                                }
+                            } else {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Confirm Wipe ALL citadel/addons/*.vpk")
+                                                .strong()
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(Color32::from_rgb(195, 50, 55)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.confirm_wipe_addons = false;
+                                    match deadlock::clear_all_addon_paks(&dir, &self.cfg_backups_dir) {
+                                        Ok(msg) => self.set_status(msg, false),
+                                        Err(e) => self.set_status(e, true),
+                                    }
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    self.confirm_wipe_addons = false;
+                                }
+                            }
+                        } else {
+                            ui.label("Set Deadlock path above to clean citadel/addons.");
+                        }
+
+                        if ui
+                            .button("Clean Temp & Orphaned Cache")
+                            .on_hover_text(
+                                "Deletes leftover temp folders, unused mod folders, and orphaned overlays",
+                            )
+                            .clicked()
+                        {
+                            self.clean_orphaned_cache();
+                        }
+                    });
                 });
                 ui.end_row();
             });
     }
+}
+
+fn exe_directory() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+}
+
+fn portable_pointer_path() -> Option<PathBuf> {
+    exe_directory().map(|d| d.join("hellcat_path.txt"))
+}
+
+fn default_os_data_dir() -> PathBuf {
+    directories::ProjectDirs::from("io", "hellcat-rs", "hellcat-rs")
+        .map(|p| p.data_local_dir().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("./hellcat_data"))
+}
+
+fn resolve_data_dir() -> PathBuf {
+    if let Some(exe_dir) = exe_directory() {
+        let ptr_file = exe_dir.join("hellcat_path.txt");
+        if let Ok(raw) = fs::read_to_string(&ptr_file) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                return if p.is_relative() { exe_dir.join(p) } else { p };
+            }
+        }
+        let local_portable = exe_dir.join("hellcat_data");
+        if local_portable.is_dir() {
+            return local_portable;
+        }
+    }
+    default_os_data_dir()
+}
+
+fn heal_portable_mod_paths(mods: &mut [ModEntry], mods_dir: &std::path::Path) {
+    for m in mods {
+        for f in &mut m.files {
+            if !f.is_file() {
+                if let Some(fname) = f.file_name() {
+                    let candidate = mods_dir.join(&m.id).join(fname);
+                    if candidate.is_file() {
+                        *f = candidate;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("create_dir '{}': {e}", dst.display()))?;
+    let entries = fs::read_dir(src).map_err(|e| format!("read_dir '{}': {e}", src.display()))?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let target = dst.join(entry.file_name());
+        if p.is_dir() {
+            copy_dir_recursive(&p, &target)?;
+        } else if p.is_file() {
+            fs::copy(&p, &target).map_err(|e| format!("copy '{}': {e}", p.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn dir_size_bytes(dir: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                total += dir_size_bytes(&p);
+            } else if let Ok(meta) = p.metadata() {
+                total += meta.len();
+            }
+        }
+    }
+    total
 }
 
 fn draw_checkerboard(painter: &egui::Painter, rect: Rect, cell: f32) {
