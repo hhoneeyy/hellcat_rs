@@ -19,7 +19,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 lz4_flex = "0.11"
 texture2ddecoder = "0.1.2"
 heatel = { version = "0.1.0", default-features = false, features = ["serde"] }
-gltf = { version = "1.4", features = ["names"] }
+gltf = { version = "1.4", features = ["names", "extras"] }
 open = "5"
 url = "2"
 
